@@ -358,7 +358,13 @@ impl Api {
             free_cash: D::ZERO,
             free_base: D::ZERO,
         };
+        let mut assets = HashSet::new();
         for b in v["balances"].as_array().context("balances")? {
+            let asset = b["asset"].as_str().context("missing balance asset")?;
+            ensure!(
+                !asset.is_empty() && assets.insert(asset),
+                "duplicate or empty balance asset"
+            );
             let f = dec(&b["free"])?;
             let l = dec(&b["locked"])?;
             ensure!(f >= D::ZERO && l >= D::ZERO, "negative balance");
@@ -379,6 +385,10 @@ impl Api {
                 }
             }
         }
+        ensure!(
+            assets.contains("USDT") || w.base > D::ZERO,
+            "no USDT or position in account response"
+        );
         Ok(w)
     }
     pub async fn open(&self, s: &str) -> Result<Vec<Value>> {
@@ -477,7 +487,12 @@ impl Api {
                 true,
             )
             .await?;
-        if !test {
+        if test {
+            ensure!(
+                v.is_object() && v.get("orderId").is_none(),
+                "unexpected order/test response"
+            );
+        } else {
             self.bind_identity(&v, s, o, true)?;
         }
         Ok(())
@@ -516,6 +531,15 @@ impl Api {
             "order cumulative mismatch"
         );
         ensure!(
+            (done == o.done) == (quote == o.quote),
+            "inconsistent cumulative delta"
+        );
+        ensure!(status != "NEW" || done.is_zero(), "NEW has execution");
+        ensure!(
+            status != "PARTIALLY_FILLED" || (done > D::ZERO && done < o.qty),
+            "invalid partial quantity"
+        );
+        ensure!(
             status != "FILLED" || done == o.qty,
             "FILLED quantity mismatch"
         );
@@ -549,9 +573,24 @@ impl Api {
     pub async fn reconcile_cancel(&self, s: &str, o: &mut Order) -> Result<()> {
         // An unknown POST result is not proof of ownership. Resolve it
         // through a matching read before sending a single mutating request.
-        self.query(s, o)
-            .await
-            .context("order unverified; cancellation withheld")?;
+        // A matching order can become visible shortly after a lost POST response.
+        for attempt in 0..3 {
+            match self.query(s, o).await {
+                Ok(()) => break,
+                Err(error) => {
+                    let quarantined = self
+                        .order_ids
+                        .lock()
+                        .map_err(|_| anyhow!("order identity lock"))?
+                        .get(&o.id)
+                        .is_some_and(Option::is_none);
+                    if quarantined || attempt == 2 {
+                        return Err(error.context("order unverified; cancellation withheld"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }
+        }
         if o.terminal() {
             return Ok(());
         }
@@ -733,14 +772,14 @@ mod tests {
 }
 
 #[cfg(test)]
-mod mock_tests {
+pub(crate) mod mock_tests {
     use super::*;
     use std::{
         io::{Read, Write},
         net::TcpListener,
         thread,
     };
-    fn mock(
+    pub(crate) fn mock(
         responses: Vec<(&'static str, &'static str, &'static str)>,
     ) -> (Api, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -788,6 +827,17 @@ mod mock_tests {
     }
     const PARTIAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_FILLED","executedQty":"0.04","cumulativeQuoteQty":"4"}"#;
     const FINAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_CANCELED","executedQty":"0.05","cumulativeQuoteQty":"5"}"#;
+    #[tokio::test]
+    async fn duplicate_or_missing_balances_fail_closed() {
+        for body in [
+            r#"{"canTrade":true,"balances":[]}"#,
+            r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"10","locked":"0"},{"asset":"USDT","free":"2","locked":"0"}]}"#,
+        ] {
+            let (api, h) = mock(vec![("GET /api/v3/account?", "200 OK", body)]);
+            assert!(api.wallet("BTC").await.is_err());
+            h.join().unwrap();
+        }
+    }
     #[tokio::test]
     async fn account_wide_open_orders_include_unrelated_symbols() {
         let (a, h) = mock(vec![(

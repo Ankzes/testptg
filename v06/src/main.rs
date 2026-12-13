@@ -28,7 +28,27 @@ struct Store {
 }
 impl Store {
     fn open(live: bool) -> Result<Self> {
-        let dir = PathBuf::from(if live { "state/live" } else { "state/paper" });
+        let dir = if live {
+            let exe = std::env::current_exe()?;
+            let profile = exe.parent().context("missing binary directory")?;
+            let target = profile.parent().context("missing target directory")?;
+            ensure!(
+                target.ends_with("target"),
+                "run the installed target/release binary"
+            );
+            let root = target.parent().context("missing project root")?;
+            ensure!(
+                std::env::current_dir()? == root,
+                "run live from {} to use its existing state/live",
+                root.display()
+            );
+            root.join("state/live")
+        } else {
+            PathBuf::from("state/paper")
+        };
+        Self::open_dir(dir, live)
+    }
+    fn open_dir(dir: PathBuf, live: bool) -> Result<Self> {
         fs::create_dir_all(&dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -59,14 +79,14 @@ impl Store {
     }
     fn load<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         let p = self.path(name);
-        if !p.exists() {
+        if !p.try_exists()? {
             return Ok(None);
         }
         Ok(Some(serde_json::from_slice(&fs::read(p)?)?))
     }
     fn clear(&self, name: &str) -> Result<()> {
         let p = self.path(name);
-        if p.exists() {
+        if p.try_exists()? {
             fs::remove_file(p)?;
             File::open(&self.dir)?.sync_all()?;
         }

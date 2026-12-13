@@ -54,16 +54,30 @@ impl Trial<'_> {
         }
     }
 
+    fn entry_matches(&self, order: &Order, generation: u64, wallet: Wallet) -> bool {
+        self.book().is_ok_and(|fresh| {
+            fresh.generation == generation
+                && entry(self.config, self.rules, self.fees, &fresh, wallet)
+                    == Some((order.price, order.qty))
+        })
+    }
+
     async fn execute(
         &self,
         order: &mut Order,
         generation: u64,
         shutdown: &mut Shutdown,
         drain: &mut bool,
+        expected: Wallet,
     ) -> Result<()> {
         ensure!(
             self.api.open("").await?.is_empty(),
             "unexpected open orders"
+        );
+        let wallet = self.wallet().await?;
+        ensure!(
+            wallet.cash == expected.cash && wallet.base == expected.base,
+            "unexpected account change before order"
         );
         let b = self.book()?;
         ensure!(
@@ -71,19 +85,21 @@ impl Trial<'_> {
             "market generation changed before submission"
         );
         if order.side == Side::Buy {
-            let wallet = self.wallet().await?;
             ensure!(
                 wallet.base.is_zero() && wallet.cash <= self.config.capital,
                 "dedicated wallet changed"
             );
-            let fresh = self.book()?;
             ensure!(
-                fresh.generation == generation
-                    && entry(self.config, self.rules, self.fees, &fresh, wallet)
-                        == Some((order.price, order.qty)),
+                self.entry_matches(order, generation, wallet),
                 "entry lost freshness"
             );
-        } else if order.market {
+        } else {
+            ensure!(
+                order.qty > D::ZERO && order.qty <= expected.free_base,
+                "sell exceeds verified inventory"
+            );
+        }
+        if order.market {
             ensure!(
                 b.bid_qty >= order.qty && self.rules.tradable(order.qty, b.bid, true),
                 "insufficient current liquidity for MARKET"
@@ -97,6 +113,31 @@ impl Trial<'_> {
         }
         let symbol = &self.config.symbol;
         self.store.mark(symbol, Some(order))?;
+        // A slow fsync can outlast the quote. Only an unsent first BUY
+        // can safely release its marker here. SELL implies existing exposure.
+        if order.side == Side::Buy {
+            let interrupted = tokio::select! {biased;
+                _=shutdown.wait()=>true,
+                _=std::future::ready(())=>false,
+            };
+            if interrupted || !self.entry_matches(order, generation, wallet) {
+                self.store.clear("unclean.json")?;
+                bail!("BUY withheld before POST: interrupted or tested quote changed");
+            }
+        } else {
+            let latest = self.book()?;
+            ensure!(
+                latest.generation == generation,
+                "book changed during order preparation"
+            );
+            if order.market {
+                ensure!(
+                    latest.bid_qty >= order.qty && self.rules.tradable(order.qty, latest.bid, true),
+                    "MARKET liquidity changed before POST"
+                );
+            }
+        }
+        order.sent = Instant::now();
         tracing::info!(%symbol,id=%order.id,side=?order.side,qty=%order.qty,price=%order.price,market=order.market,"live submit");
         let outcome = self.api.submit(symbol, order, false).await;
         if let Err(ref error) = outcome {
@@ -119,18 +160,32 @@ impl Trial<'_> {
             } else {
                 tokio::time::sleep(Duration::from_millis(650)).await;
             }
-            if self.api.query(symbol, order).await.is_err() {
+            let previous_done = order.done;
+            if let Err(error) = self.api.query(symbol, order).await {
+                tracing::warn!(%error,id=%order.id,"query failed, reconciling");
                 break;
             }
-            self.store.mark(symbol, Some(order))?;
+            if order.terminal() || previous_done != order.done {
+                if let Err(error) = self.store.mark(symbol, Some(order)) {
+                    if !order.terminal() {
+                        self.api.reconcile_cancel(symbol, order).await?;
+                    }
+                    return Err(error.context("cannot persist exchange update"));
+                }
+            }
             if order.terminal() {
                 break;
+            }
+            if order.market {
+                continue;
             }
             if *drain
                 || self.book().map_or(true, |b| {
                     b.generation != generation
                         || if order.side == Side::Buy {
-                            b.ask <= order.price || b.bid < order.price
+                            b.ask <= order.price
+                                || b.bid < order.price
+                                || quote_edge(self.config, self.rules, self.fees, &b).is_none()
                         } else {
                             !order.market
                                 && self
@@ -165,6 +220,24 @@ impl Trial<'_> {
         bail!("exchange settlement unresolved for {}", order.id)
     }
 
+    async fn liquid_bid(&self, qty: D) -> Result<Book> {
+        let mut rx = self.books.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(b) = current(&rx, self.config) {
+                    if b.bid_qty >= qty && self.rules.tradable(qty, b.bid, true) {
+                        return Ok(b);
+                    }
+                }
+                rx.changed()
+                    .await
+                    .context("exit channel closed with inventory")?;
+            }
+        })
+        .await
+        .context("insufficient executable bid for 5 seconds; inventory remains")?
+    }
+
     async fn fresh_book(&self) -> Result<Book> {
         crate::wait_book(&mut self.books.clone(), self.config).await
     }
@@ -181,7 +254,7 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
     );
     let store = Store::open(true)?;
     ensure!(
-        !store.path("unclean.json").exists(),
+        !store.path("unclean.json").try_exists()?,
         "unresolved live trial in state/live/unclean.json"
     );
     let mut shutdown = Shutdown::listen()?;
@@ -206,6 +279,10 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         halted: false,
         symbol: "USDT".into(),
     });
+    ensure!(
+        day.initial > D::ZERO && day.symbol == "USDT",
+        "invalid live daily baseline"
+    );
     ensure!(day.date <= date, "UTC clock rollback");
     if day.date != date {
         day.date = date;
@@ -228,12 +305,10 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         vec![s.to_owned()]
     } else {
         tracing::info!("scanning public MEXC Spot");
-        api.candidates(&config)
-            .await?
-            .into_iter()
-            .take(6)
-            .map(|row| row.1)
-            .collect()
+        let mut rows = api.candidates(&config).await?;
+        // Rank the viable shortlist by turnover, then depth, then net edge.
+        rows.sort_by_key(|r| std::cmp::Reverse((r.4, r.3, r.0)));
+        rows.into_iter().take(6).map(|row| row.1).collect()
     };
     for s in symbols {
         config.symbol = s;
@@ -253,7 +328,7 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             _=shutdown.wait()=>return Ok(()),
             r=find_entry(&trial,account)=>r,
         };
-        let Some((_, price, qty)) = candidate? else {
+        let Some((b, price, qty)) = candidate? else {
             tracing::info!(symbol=%config.symbol,"no qualifying fresh entry");
             continue;
         };
@@ -269,60 +344,75 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             _=shutdown.wait()=>return Ok(()),
             _=std::future::ready(())=>{}
         }
-        let before = trial.wallet().await?;
-        ensure!(
-            before.base.is_zero() && before.cash == account.cash,
-            "account changed during preflight"
-        );
-        let candidate = tokio::select! {biased;
-            _=shutdown.wait()=>return Ok(()),
-            r=find_entry(&trial,before)=>r,
-        };
-        let Some((b, price, qty)) = candidate? else {
+        let before = account;
+        // A test submission covers this exact price and quantity only.
+        if !trial.entry_matches(&test_order, b.generation, before) {
+            tracing::info!(symbol=%config.symbol,"tested entry changed, skipping");
             continue;
-        };
+        }
+        ensure!(
+            day.date == chrono::Utc::now().date_naive().to_string(),
+            "UTC rollover during scan"
+        );
         ensure!(
             before.cash - day.initial - risk_reserve(&config, f) > -config.daily_stop,
             "insufficient daily risk allowance"
         );
         store.save("trial-day.json", &day)?;
-        let mut buy = trial.order(Side::Buy, price, qty, false);
+        let mut buy = test_order;
         let mut draining = false;
         trial
-            .execute(&mut buy, b.generation, &mut shutdown, &mut draining)
+            .execute(&mut buy, b.generation, &mut shutdown, &mut draining, before)
             .await?;
         let bought = trial.settlement(before, &buy).await?;
+        let mut inventory = bought;
         if bought.base > D::ZERO {
             let cost = (before.cash - bought.cash) / bought.base;
             let b = trial
                 .fresh_book()
                 .await
                 .context("inventory open; wait for fresh exit book failed")?;
-            let stop = cost * (D::ONE - bps(config.position_stop_bps));
+            let daily_floor = (day.initial - config.daily_stop - bought.cash) / bought.base;
+            let stop = (cost * (D::ONE - bps(config.position_stop_bps))).max(daily_floor);
             trial.position_stop = Some(stop);
             let position_stop = b.bid * (D::ONE - f.taker) <= stop;
-            let mut inventory = bought;
+
+            if !draining {
+                tokio::select! {biased;
+                    _=shutdown.wait()=>draining=true,
+                    _=std::future::ready(())=>{}
+                }
+            }
             if !draining && !position_stop {
                 let qty = floor(bought.free_base, r.step);
                 let px = exit_price(&config, &r, f, &b, cost);
                 if r.tradable(qty, px, false) {
                     let mut sell = trial.order(Side::Sell, px, qty, false);
                     trial
-                        .execute(&mut sell, b.generation, &mut shutdown, &mut draining)
+                        .execute(
+                            &mut sell,
+                            b.generation,
+                            &mut shutdown,
+                            &mut draining,
+                            bought,
+                        )
                         .await?;
                     inventory = trial.settlement(bought, &sell).await?;
                 }
             }
             if inventory.base > D::ZERO {
-                let b = trial
-                    .fresh_book()
-                    .await
-                    .context("inventory open; no fresh MARKET book")?;
                 let qty = floor(inventory.free_base, r.step);
                 if qty > D::ZERO {
+                    let b = trial.liquid_bid(qty).await?;
                     let mut exit = trial.order(Side::Sell, b.bid, qty, true);
                     trial
-                        .execute(&mut exit, b.generation, &mut shutdown, &mut draining)
+                        .execute(
+                            &mut exit,
+                            b.generation,
+                            &mut shutdown,
+                            &mut draining,
+                            inventory,
+                        )
                         .await?;
                     inventory = trial.settlement(inventory, &exit).await?;
                 }
@@ -336,7 +426,7 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         }
         let after = trial.wallet().await?;
         ensure!(
-            after.base.is_zero() && api.open("").await?.is_empty(),
+            after.base.is_zero() && after.cash == inventory.cash && api.open("").await?.is_empty(),
             "live trial is not flat"
         );
         day.halted = risk_halt(&config, after.cash - day.initial);
@@ -354,6 +444,7 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
     let result = tokio::time::timeout(Duration::from_secs(8), async {
         let mut consecutive = 0;
         let mut generation = None;
+        let mut last_ms = None;
         loop {
             rx.changed().await.context("live L2 stream closed")?;
             let b = rx.borrow_and_update().clone();
@@ -364,7 +455,12 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
             if Some(b.generation) != generation {
                 consecutive = 0;
                 generation = Some(b.generation);
+                last_ms = None;
             }
+            if last_ms == Some(b.server_ms) {
+                continue;
+            }
+            last_ms = Some(b.server_ms);
             if let Some((p, q)) = entry(c, trial.rules, trial.fees, &b, account) {
                 consecutive += 1;
                 if consecutive >= 3 {
@@ -377,4 +473,141 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
     })
     .await;
     result.unwrap_or(Ok(None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exclusive_lock_and_restart_marker() {
+        let path =
+            std::env::temp_dir().join(format!("live-lock-{}-{}", std::process::id(), now_ms()));
+        let store = Store::open_dir(path.clone(), true).unwrap();
+        store.mark("BTCUSDT", None).unwrap();
+        assert!(Store::open_dir(path.clone(), true).is_err());
+        drop(store);
+        let reopened = Store::open_dir(path.clone(), true).unwrap();
+        assert!(reopened.path("unclean.json").try_exists().unwrap());
+        drop(reopened);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "live-trading"))]
+mod execution_tests {
+    use super::*;
+    use crate::api::mock_tests::mock;
+    const FLAT: &str =
+        r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"10","locked":"0"}]}"#;
+    const LONG: &str = r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"0","locked":"0"},{"asset":"BTC","free":"0.1","locked":"0"}]}"#;
+    const BUY: &str = r#"{"symbol":"BTCUSDT","orderId":"42","clientOrderId":"buy","side":"BUY","origQty":"0.1","price":"100","executedQty":"0.1","cumulativeQuoteQty":"10","status":"FILLED"}"#;
+    const SELL: &str = r#"{"symbol":"BTCUSDT","orderId":"43","clientOrderId":"sell","side":"SELL","origQty":"0.1","type":"MARKET","executedQty":"0.1","cumulativeQuoteQty":"10","status":"FILLED"}"#;
+    const OPEN: (&str, &str, &str) = ("GET /api/v3/openOrders?", "200 OK", "[]");
+    const ACCOUNT: &str = "GET /api/v3/account?";
+    const GET: &str = "GET /api/v3/order?";
+    const POST: &str = "POST /api/v3/order?";
+    #[tokio::test]
+    async fn lost_buy_ack_and_market_exit_during_drain() -> Result<()> {
+        let (api, server) = mock(vec![
+            ("POST /api/v3/order/test?", "200 OK", "{}"),
+            OPEN,
+            (ACCOUNT, "200 OK", FLAT),
+            (POST, "DROP", ""),
+            (GET, "400 Bad Request", r#"{"code":-2013}"#),
+            (GET, "200 OK", BUY),
+            (ACCOUNT, "200 OK", LONG),
+            OPEN,
+            OPEN,
+            (ACCOUNT, "200 OK", LONG),
+            (POST, "200 OK", SELL),
+            (
+                GET,
+                "200 OK",
+                r#"{"symbol":"BTCUSDT","orderId":"43","clientOrderId":"sell","side":"SELL","origQty":"0.1","type":"MARKET","executedQty":"0","cumulativeQuoteQty":"0","status":"NEW"}"#,
+            ),
+            (GET, "200 OK", SELL),
+            (ACCOUNT, "200 OK", FLAT),
+            OPEN,
+        ]);
+        let path =
+            std::env::temp_dir().join(format!("live-cycle-{}-{}", std::process::id(), now_ms()));
+        let store = Store::open_dir(path.clone(), true)?;
+        let c = Config::load_live("config.json", "10")?;
+        let r = Rules {
+            base: "BTC".into(),
+            tick: d("0.01"),
+            step: d("0.001"),
+            min_qty: d("0.001"),
+            min_notional: D::ONE,
+            market_min: D::ONE,
+        };
+        let b = Book {
+            bid: d("100"),
+            ask: d("100.5"),
+            bid_qty: D::ONE,
+            ask_qty: D::ONE,
+            at: Instant::now(),
+            server_ms: now_ms(),
+            generation: 1,
+            quality: Quality::default(),
+        };
+        let (tx, rx) = watch::channel(Some(b.clone()));
+        let t = Trial {
+            api: &api,
+            store: &store,
+            config: &c,
+            rules: &r,
+            fees: Fees {
+                maker: D::ZERO,
+                taker: D::ZERO,
+            },
+            books: &rx,
+            position_stop: None,
+        };
+        let mut stop = Shutdown::listen()?;
+        let mut drain = false;
+        let w = Wallet {
+            cash: d("10"),
+            free_cash: d("10"),
+            base: D::ZERO,
+            free_base: D::ZERO,
+        };
+        let mut buy = t.order(Side::Buy, b.bid, d("0.1"), false);
+        buy.id = "buy".into();
+        assert!(t.entry_matches(&buy, 1, w));
+        assert!(!t.entry_matches(&buy, 2, w));
+        tx.send_replace(Some(Book {
+            bid: d("99.99"),
+            ..b.clone()
+        }));
+        assert!(!t.entry_matches(&buy, 1, w));
+        tx.send_replace(Some(b.clone()));
+        api.submit(&c.symbol, &buy, true).await?;
+        t.execute(&mut buy, 1, &mut stop, &mut drain, w).await?;
+        let inventory = t.settlement(w, &buy).await?;
+        assert_eq!(inventory.base, buy.done);
+        let mut exit = t.order(Side::Sell, b.bid, inventory.base, true);
+        exit.id = "sell".into();
+        tx.send_replace(Some(Book {
+            bid_qty: d("0.001"),
+            ..b.clone()
+        }));
+        let replenish = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send_replace(Some(b.clone()));
+        };
+        let (ready, ()) = tokio::join!(t.liquid_bid(inventory.base), replenish);
+        assert!(ready?.bid_qty >= inventory.base);
+        drain = true;
+        t.execute(&mut exit, 1, &mut stop, &mut drain, inventory)
+            .await?;
+        let after = t.settlement(inventory, &exit).await?;
+        assert!(after.base.is_zero());
+        assert_eq!(after.cash, w.cash);
+        assert!(store.path("unclean.json").try_exists()?);
+        server.join().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
 }
