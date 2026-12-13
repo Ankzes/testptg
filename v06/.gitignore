@@ -1,0 +1,10 @@
+/target/
+__pycache__/
+*.log
+.env*
+/state/
+/adaptive-runs/
+/paper-runs/
+*.lock.tmp
+/.adaptive-paper.lock
+/.v04-build-ok*
