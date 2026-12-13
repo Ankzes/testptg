@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicI64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -40,6 +40,9 @@ pub struct Api {
     offset: i64,
     base_url: String,
     blocked_until: Arc<AtomicI64>,
+    // One account-scoped API instance per bounded trial. None quarantines
+    // conflicting identity evidence; never cancel such an order by client ID.
+    order_ids: Arc<Mutex<HashMap<String, Option<String>>>>,
 }
 impl Api {
     pub fn new(auth: bool) -> Result<Self> {
@@ -72,6 +75,7 @@ impl Api {
             offset: 0,
             base_url: "https://api.mexc.com".into(),
             blocked_until: Arc::new(AtomicI64::new(0)),
+            order_ids: Arc::default(),
         })
     }
     async fn request(
@@ -388,6 +392,61 @@ impl Api {
             .await?;
         Ok(v.as_array().context("open orders")?.clone())
     }
+    fn bind_identity(&self, v: &Value, symbol: &str, o: &Order, ack: bool) -> Result<()> {
+        let mut ids = self
+            .order_ids
+            .lock()
+            .map_err(|_| anyhow!("order identity lock"))?;
+        let verified = (|| -> Result<String> {
+            let id = match &v["orderId"] {
+                Value::String(id)
+                    if !id.is_empty()
+                        && id.len() <= 128
+                        && id != "0"
+                        && id
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) =>
+                {
+                    id.clone()
+                }
+                n if n.as_u64().is_some_and(|id| id > 0) => n.to_string(),
+                _ => bail!("invalid exchange order ID"),
+            };
+            if let Some(previous) = ids.get(&o.id) {
+                ensure!(
+                    previous.as_ref() == Some(&id),
+                    "exchange order ID changed or quarantined"
+                );
+            }
+            ensure!(v["symbol"] == symbol, "symbol mismatch");
+            // MEXC's creation response can omit clientOrderId. A query must
+            // positively confirm both IDs before any cancellation.
+            if !ack || v.get("clientOrderId").is_some() {
+                ensure!(
+                    v["clientOrderId"] == o.id.as_str(),
+                    "client order ID mismatch"
+                );
+            }
+            ensure!(v["side"] == o.side.as_str(), "order side mismatch");
+            ensure!(dec(&v["origQty"])? == o.qty, "original order size mismatch");
+            if !o.market {
+                ensure!(dec(&v["price"])? == o.price, "limit price mismatch");
+            }
+            if let Some(kind) = v.get("type") {
+                ensure!(
+                    if o.market {
+                        kind == "MARKET"
+                    } else {
+                        kind == "LIMIT_MAKER" || kind == "LIMIT"
+                    },
+                    "order type mismatch"
+                );
+            }
+            Ok(id)
+        })();
+        ids.insert(o.id.clone(), verified.as_ref().ok().cloned());
+        verified.map(|_| ())
+    }
     pub async fn submit(&self, s: &str, o: &Order, test: bool) -> Result<()> {
         ensure!(
             test || cfg!(feature = "live-trading"),
@@ -419,7 +478,7 @@ impl Api {
             )
             .await?;
         if !test {
-            ensure!(v.get("orderId").is_some(), "missing order acknowledgement");
+            self.bind_identity(&v, s, o, true)?;
         }
         Ok(())
     }
@@ -432,10 +491,7 @@ impl Api {
                 true,
             )
             .await?;
-        ensure!(
-            v["symbol"] == s && v["side"] == o.side.as_str() && v["clientOrderId"] == o.id.as_str(),
-            "order response mismatch"
-        );
+        self.bind_identity(&v, s, o, false)?;
         let status = v["status"].as_str().context("order status")?;
         ensure!(
             matches!(
@@ -468,24 +524,38 @@ impl Api {
         o.status = status.into();
         Ok(())
     }
-    pub async fn cancel(&self, s: &str, id: &str) -> Result<()> {
+    async fn cancel(&self, s: &str, id: &str) -> Result<()> {
         ensure!(
             cfg!(feature = "live-trading"),
             "real cancellation disabled in default audit build"
         );
+        let exchange_id = self
+            .order_ids
+            .lock()
+            .map_err(|_| anyhow!("order identity lock"))?
+            .get(id)
+            .cloned()
+            .flatten()
+            .context("missing verified exchange ID")?;
         self.request(
             Method::DELETE,
             "/api/v3/order",
-            vec![("symbol", s.into()), ("origClientOrderId", id.into())],
+            vec![("symbol", s.into()), ("orderId", exchange_id)],
             true,
         )
         .await?;
         Ok(())
     }
     pub async fn reconcile_cancel(&self, s: &str, o: &mut Order) -> Result<()> {
-        if self.query(s, o).await.is_ok() && o.terminal() {
+        // An unknown POST result is not proof of ownership. Resolve it
+        // through a matching read before sending a single mutating request.
+        self.query(s, o)
+            .await
+            .context("order unverified; cancellation withheld")?;
+        if o.terminal() {
             return Ok(());
         }
+        // Even a lost DELETE response may mean success. Only read thereafter.
         let _ = self.cancel(s, &o.id).await;
         for _ in 0..3 {
             tokio::time::sleep(Duration::from_millis(450)).await;
@@ -716,8 +786,50 @@ mod mock_tests {
             market: false,
         }
     }
-    const PARTIAL: &str = r#"{"symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_FILLED","executedQty":"0.04","cumulativeQuoteQty":"4"}"#;
-    const FINAL: &str = r#"{"symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_CANCELED","executedQty":"0.05","cumulativeQuoteQty":"5"}"#;
+    const PARTIAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_FILLED","executedQty":"0.04","cumulativeQuoteQty":"4"}"#;
+    const FINAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_CANCELED","executedQty":"0.05","cumulativeQuoteQty":"5"}"#;
+    #[tokio::test]
+    async fn account_wide_open_orders_include_unrelated_symbols() {
+        let (a, h) = mock(vec![(
+            "GET /api/v3/openOrders?recvWindow=",
+            "200 OK",
+            r#"[{"symbol":"ETHUSDT"}]"#,
+        )]);
+        assert!(!a.open("").await.unwrap().is_empty());
+        h.join().unwrap();
+    }
+    #[tokio::test]
+    async fn changed_exchange_id_quarantines_cancellation() {
+        let (a, h) = mock(vec![("GET /api/v3/order?", "200 OK", PARTIAL)]);
+        let mut o = order();
+        let ack = serde_json::json!({"orderId":43,"symbol":"BTCUSDT","origQty":"0.1","price":"100","side":"BUY"});
+        a.bind_identity(&ack, "BTCUSDT", &o, true).unwrap();
+        let error = a.reconcile_cancel("BTCUSDT", &mut o).await.unwrap_err();
+        assert!(format!("{error:#}").contains("exchange order ID changed"));
+        assert_eq!(o.done, D::ZERO);
+        assert!(a.bind_identity(&ack, "BTCUSDT", &o, true).is_err());
+        h.join().unwrap();
+    }
+    #[test]
+    fn mismatched_ack_rejected() {
+        for (field, invalid) in [
+            ("orderId", ""),
+            ("symbol", "ETHUSDT"),
+            ("clientOrderId", "other"),
+            ("origQty", "0.2"),
+            ("side", "SELL"),
+            ("price", "101"),
+            ("type", "MARKET"),
+        ] {
+            let a = Api::new(false).unwrap();
+            let mut ack: Value = serde_json::from_str(PARTIAL).unwrap();
+            ack[field] = Value::String(invalid.into());
+            assert!(
+                a.bind_identity(&ack, "BTCUSDT", &order(), true).is_err(),
+                "{field}"
+            );
+        }
+    }
     #[tokio::test]
     async fn mock_partial_then_terminal() {
         let (a, h) = mock(vec![
@@ -781,7 +893,11 @@ mod mock_tests {
         let (a, h) = mock(vec![
             ("POST /api/v3/order?", "DROP", ""),
             ("GET /api/v3/order?", "200 OK", PARTIAL),
-            ("DELETE /api/v3/order?", "200 OK", r#"{}"#),
+            (
+                "DELETE /api/v3/order?symbol=BTCUSDT&orderId=42&",
+                "200 OK",
+                r#"{}"#,
+            ),
             ("GET /api/v3/order?", "200 OK", FINAL),
         ]);
         let mut o = order();

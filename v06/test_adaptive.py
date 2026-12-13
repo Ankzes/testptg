@@ -103,6 +103,20 @@ class LedgerTest(unittest.TestCase):
 
 
 class Selection(unittest.TestCase):
+    def test_sparse_technical_probe_does_not_win_on_flow_spike(self):
+        from test_scan_v042 import r
+        cfg=dict(CFG,min_net_bps='1',slippage_bps_paper='10')
+        def observed(symbol, gain, buys, sells, flow):
+            sample=r(symbol=symbol,median_spread_bps=gain,buys=buys,sells=sells,
+                     p10_depth_usdt='5')
+            return m.candidate_from(symbol,sample,cfg,20,D(flow),D(3))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            lit=observed('LITUSDT','47.28',11,5,'133.53')
+            fox=observed('FOXSYUSDT','50.15',14,16,'8.12')
+        self.assertIn('low top-of-book depth',out.getvalue())
+        self.assertEqual((lit.kind,fox.kind),('TECHNICAL','TECHNICAL'))
+        self.assertIs(m.choose([lit,fox],m.defaultdict(m.History),0),fox)
+
     def test_prior_activity_cost(self):
         a,b=cand('AUSDT',flow='1'),cand('BUSDT',flow='10')
         self.assertIs(m.choose([a,b],m.defaultdict(m.History),0),b)

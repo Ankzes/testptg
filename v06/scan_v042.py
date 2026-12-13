@@ -58,6 +58,7 @@ def positive_or_zero(value):
 def discover(allowed, meta, volumes, books, cfg):
     result, counts = [], Counter()
     budget = base.dec(cfg['order_usdt'])
+    stop_fraction = base.dec(cfg.get('position_stop_bps', 0)) / 10000
     for s in sorted(set(allowed)):
         if not isinstance(s, str) or not base.SYMBOL.fullmatch(s):
             counts['not_usdt'] += 1
@@ -104,8 +105,10 @@ def discover(allowed, meta, volumes, books, cfg):
                     minimum = max(minimum,base.dec(f['minQty']))
                 elif f['filterType'] in ('MIN_NOTIONAL','NOTIONAL'):
                     minq = max(minq,base.dec(f['minNotional']))
-            qty = (budget/(ask*(1+maker))/step).to_integral_value(rounding=ROUND_DOWN)*step
-            if qty < max(step,minimum) or qty*bid < max(minq,minmarket):
+            # Maker BUY joins the bid. Allow for the stop price when checking
+            # minimum exit notional, matching Rust entry_at.
+            qty = (budget/(bid*(1+maker))/step).to_integral_value(rounding=ROUND_DOWN)*step
+            if qty < max(step,minimum) or qty*bid*(1-stop_fraction) < max(minq,minmarket):
                 counts['budget'] += 1
                 continue
             depth = min(bid*bq,ask*aq)
@@ -147,11 +150,21 @@ def shortlist(markets, cap, min_net, max_spread, budget):
     return out
 
 
-def trade_rank(m, a):
+def entry_depth(cfg):
+    # Quote-value proxy for the two q * min_depth_multiple checks in Rust.
+    return base.dec(cfg['order_usdt']) * base.dec(cfg['min_depth_multiple'])
+
+
+def flow_ratio(flow, depth, required):
+    # Thin BBOs cannot increase the score by shrinking the denominator.
+    return flow / max(depth, required)
+
+
+def trade_rank(m, a, required=D(1)):
     buys,sells,age,flow = a
     # Recent data rank, not a hard gate. A one-sided interval can still be tested.
     return (age is not None and age <= 30000, bool(buys and sells),
-            flow/max(m.depth,D(1)), min(buys,sells), buys+sells,
+            min(buys,sells), flow_ratio(flow,m.depth,required), buys+sells,
             -(age if age is not None else 10**9), m.volume)
 
 
@@ -184,7 +197,7 @@ def classify(r, cfg, seconds):
         if r['books']<5 or r['warmed']<1:
             return 'UNAVAILABLE',['not enough synchronized books'],None
         if r['lagged'] or r['resets'] or r['generation']!=1:
-            return 'UNAVAILABLE',['feed reconnect/loss'],None
+            return 'UNAVAILABLE',[f"feed reconnect/loss generation={r['generation']} resets={r['resets']} lagged={r['lagged']}"],None
         age=r.get('latest_age_ms')
         if type(age) is not int or not 0<=age<=cfg['stale_ms']:
             return 'UNAVAILABLE',['no fresh book at probe end'],None
@@ -196,7 +209,8 @@ def classify(r, cfg, seconds):
         why=[]
         if net<base.dec(cfg['min_net_bps']): why.append('median net below paper entry threshold')
         if spread>base.dec(cfg['max_spread_bps']): why.append('median spread above paper cap')
-        if depth<base.dec(cfg['order_usdt']): why.append('low observed top-of-book depth')
+        if depth < entry_depth(cfg):
+            why.append(f'low top-of-book depth p10={depth:.2f} USDT, entry estimate={entry_depth(cfg):f} USDT')
         if not r['buys'] or not r['sells']: why.append('no two-sided trades during probe')
         # Worst gap and lower-decile edge are diagnostic statistics, no longer gates.
         rank=(bool(r['buys'] and r['sells']),min(r['buys'],r['sells']),r['buys']+r['sells'],r['books'],net,depth)
@@ -229,7 +243,7 @@ def pick(api,binary,cfg,args):
         return inspect_one(binary,args.symbol,cfg,args.probe_seconds)
     markets,counts=discover(*market_data(api),cfg)
     print(f'MARKETS {len(markets)} | excluded={dict(counts)}',flush=True)
-    minimum=base.dec(cfg['min_net_bps']); maximum=base.dec(cfg['max_spread_bps']); budget=base.dec(cfg['order_usdt'])
+    minimum=base.dec(cfg['min_net_bps']); maximum=base.dec(cfg['max_spread_bps']); budget=entry_depth(cfg)
     pre=shortlist(markets,args.precheck,minimum,maximum,budget)
     if not pre:
         print("No market metadata candidates; trying BTCUSDT control via Rust rules",flush=True)
@@ -253,8 +267,8 @@ def pick(api,binary,cfg,args):
     def promising(x):
         m,a=x
         return minimum<=m.net and m.spread<=maximum and m.depth>=budget
-    first=sorted([x for x in recent if promising(x)],key=lambda x:trade_rank(*x),reverse=True)
-    allrank=sorted(recent,key=lambda x:trade_rank(*x),reverse=True)
+    first=sorted([x for x in recent if promising(x)],key=lambda x:trade_rank(*x,budget),reverse=True)
+    allrank=sorted(recent,key=lambda x:trade_rank(*x,budget),reverse=True)
     # Reserve 1/3 of the probe budget for the most active symbols, even when
     # their snapshot edge is too small. Include at least one control if possible.
     n=args.candidates

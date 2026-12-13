@@ -101,6 +101,27 @@ impl Config {
     pub fn load_replay(path: &str) -> Result<Self> {
         Self::read(path, true)
     }
+    /// The CLI budget limits total entry debit, including maker fees. Never
+    /// derive it from a paper portfolio balance or from exchange free cash.
+    pub fn load_live(path: &str, budget: &str) -> Result<Self> {
+        ensure!(
+            !budget.is_empty()
+                && budget.len() <= 64
+                && budget.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+            "live budget must be a plain decimal in USDT"
+        );
+        let limit = D::from_str_exact(budget).context("invalid live budget")?;
+        ensure!(
+            limit > D::ZERO && limit <= D::from(50),
+            "live budget must be >0 and <=50 USDT"
+        );
+        let mut c: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        c.capital = limit;
+        c.order_usdt = limit;
+        c.starting_balance = None;
+        c.validate_common(false)?;
+        Ok(c)
+    }
     pub fn start_cash(&self) -> D {
         self.starting_balance.unwrap_or(self.capital)
     }
@@ -110,6 +131,14 @@ impl Config {
         Ok(c)
     }
     fn validate(&self, replay: bool) -> Result<()> {
+        self.validate_common(replay)?;
+        ensure!(
+            self.order_usdt <= self.capital / D::TWO,
+            "paper order <=50% capital"
+        );
+        Ok(())
+    }
+    fn validate_common(&self, replay: bool) -> Result<()> {
         ensure!(
             self.symbol.ends_with("USDT")
                 && self.symbol.len() > 4
@@ -124,8 +153,8 @@ impl Config {
                 && self.capital <= d("50")
                 && self.start_cash() >= self.capital
                 && self.order_usdt > D::ZERO
-                && self.order_usdt <= self.capital / d("2"),
-            "capital <=50; starting_balance >= capital; order <=50% capital"
+                && self.order_usdt <= self.capital,
+            "capital <=50; starting_balance >= capital; order <= capital"
         );
         ensure!(
             self.daily_stop > D::ZERO
@@ -362,11 +391,11 @@ pub fn entry(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet) -> Option<(D, 
 pub fn entry_at(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet) -> Option<(D, D)> {
     let p = quote_edge_at(c, r, f, b)?;
     // Cap worst-case debit, including maker fee, not only order notional.
-    let q = floor(
-        c.order_usdt.min(w.free_cash) / (D::ONE + f.maker) / p,
-        r.step,
-    );
-    if !r.tradable(q, p, false)
+    let budget = c.order_usdt.min(w.free_cash);
+    let q = floor(budget / (D::ONE + f.maker) / p, r.step);
+    // Decimal division can round up at a step boundary. Check the actual debit too.
+    if q * p * (D::ONE + f.maker) > budget
+        || !r.tradable(q, p, false)
         || b.bid_qty < q * c.min_depth_multiple
         || b.ask_qty < q * c.min_depth_multiple
     {
@@ -514,6 +543,45 @@ mod tests {
         c.poll_ms = 500;
         c.starting_balance = Some(D::ZERO);
         assert!(c.validate(false).is_err());
+    }
+    #[test]
+    fn explicit_live_budget_keeps_paper_limits_separate() {
+        for amount in ["10", "10.75", "50"] {
+            let c = Config::load_live("config.json", amount).unwrap();
+            assert_eq!(c.order_usdt, d(amount));
+            assert_eq!(c.capital, d(amount));
+            assert!(c.starting_balance.is_none());
+            let f = Fees {
+                maker: d("0.001"),
+                taker: d("0.001"),
+            };
+            let wallet = Wallet {
+                cash: d("500"),
+                free_cash: d("500"),
+                base: D::ZERO,
+                free_base: D::ZERO,
+            };
+            let (price, qty) = entry_at(&c, &rules(), f, &book(), wallet).unwrap();
+            assert!(price * qty * (D::ONE + f.maker) <= c.capital);
+            assert!(c.validate(false).is_err());
+            assert!(c.validate(true).is_err());
+        }
+        for amount in [
+            "",
+            "NaN",
+            "1e1",
+            "1_0",
+            "-1",
+            "0",
+            "2.50",
+            "50.01",
+            "50.000000000000000000000000000000001",
+        ] {
+            assert!(
+                Config::load_live("config.json", amount).is_err(),
+                "{amount}"
+            );
+        }
     }
     #[test]
     fn rounding() {

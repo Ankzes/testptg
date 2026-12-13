@@ -56,8 +56,8 @@ class Candidate:
         # Prefer trade flow and tolerable failure cost. No invented probability.
         edge_ratio = self.gain/(self.loss+D('0.01'))
         return (self.kind == 'STRATEGY', self.buys > 0 and self.sells > 0,
-                self.break_even is not None, min(self.flow,D(100)) * max(ZERO,edge_ratio),
-                min(self.buys,self.sells), self.gain)
+                self.break_even is not None, min(self.buys,self.sells),
+                min(self.flow,D(100)) * max(ZERO,edge_ratio), self.gain)
 
 
 def candidate_from(symbol, r, cfg, seconds, flow, adverse):
@@ -71,7 +71,8 @@ def candidate_from(symbol, r, cfg, seconds, flow, adverse):
     c=Candidate(symbol,maker,taker,gain,loss,p,flow,r['buys'],r['sells'],kind)
     print(f'{kind} {symbol}: gain={gain:.2f}bps exit_loss={loss:.2f}bps '
           f'break_even={"n/a" if p is None else f"{p*100:.1f}%"} '
-          f'buy/sell={c.buys}/{c.sells} flow/depth={flow:.2f}',flush=True)
+          f'buy/sell={c.buys}/{c.sells} flow/depth={flow:.2f}'
+          + (' | ' + '; '.join(why) if why else ''),flush=True)
     return c
 
 
@@ -88,6 +89,7 @@ def control_fallback(binary,cfg,args,stop,seen):
 
 
 def discover(api,binary,cfg,args,stop=None):
+    required_depth=scan.entry_depth(cfg)
     markets,counts=scan.discover(*scan.market_data(api),cfg)
     print(f'MARKETS {len(markets)} excluded={dict(counts)}',flush=True)
     if args.symbol:
@@ -97,7 +99,7 @@ def discover(api,binary,cfg,args,stop=None):
             print(f'SKIP {symbol}: unavailable in market rules or budget',flush=True)
     else:
         pre=scan.shortlist(markets,args.precheck,base.dec(cfg['min_net_bps']),
-                           base.dec(cfg['max_spread_bps']),base.dec(cfg['order_usdt']))
+                           base.dec(cfg['max_spread_bps']),required_depth)
     t0=time.monotonic(); v=api.get('/api/v3/time'); anchor=(t0+time.monotonic())/2
     server=v.get('serverTime') if isinstance(v,dict) else None
     if type(server) is not int or server<=0: raise ValueError('invalid exchange clock')
@@ -112,16 +114,16 @@ def discover(api,binary,cfg,args,stop=None):
             continue
         except scan.BAD:
             continue
-        flow=a[3]/max(D(1),m.depth)
+        flow=scan.flow_ratio(a[3],m.depth,required_depth)
         gain,loss,_=economics(m.spread,m.maker,m.taker,base.dec(cfg['slippage_bps_paper']),args.adverse_bps)
         # 2-minute recent flow is only a proxy; capped history and unknown queue ahead.
         rank=(a[2] is not None and a[2]<=30000, bool(a[0] and a[1]),
-              min(flow,D(100))*max(ZERO,gain)/(loss+D('.01')), min(a[0],a[1]),m.volume)
+              min(a[0],a[1]), min(flow,D(100))*max(ZERO,gain)/(loss+D('.01')),m.volume)
         recent.append((m,a,flow,rank))
     if not recent: return control_fallback(binary,cfg,args,stop,set())
     ranked=sorted(recent,key=lambda x:x[3],reverse=True)
     eligible=[x for x in ranked if base.dec(cfg['min_net_bps'])<=x[0].net and
-              x[0].spread<=base.dec(cfg['max_spread_bps']) and x[0].depth>=base.dec(cfg['order_usdt'])]
+              x[0].spread<=base.dec(cfg['max_spread_bps']) and x[0].depth>=required_depth]
     selected=[]; seen=set()
     cap=len(ranked) if args.symbol else args.candidates
     for group,n in [(eligible,max(1,cap*2//3)),(ranked,cap)]:

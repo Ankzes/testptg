@@ -1,6 +1,7 @@
 mod api;
 mod feed;
 mod l2;
+mod live;
 mod model;
 mod private;
 mod queue;
@@ -991,11 +992,6 @@ async fn main() -> Result<()> {
             let _ = tracing_subscriber::fmt::try_init();
             return feed::probe(args[2].clone(), args[3].parse::<u64>()?).await;
         }
-        // No CLI path to private requests, regardless of build features.
-        anyhow::ensure!(
-            args.get(1).map(String::as_str) != Some("live"),
-            "v0.6 paper only"
-        );
     }
     tracing_subscriber::fmt()
         .with_ansi(false)
@@ -1007,11 +1003,20 @@ async fn main() -> Result<()> {
     let mode = args.get(1).map(String::as_str).unwrap_or("paper");
     if !matches!(
         mode,
-        "paper" | "scan" | "latency" | "watch-scan" | "record" | "replay"
+        "paper" | "live" | "live-check" | "scan" | "latency" | "watch-scan" | "record" | "replay"
     ) {
-        bail!("usage: mexc-spread [paper|scan|watch-scan|record|replay|latency] [config.json]");
+        bail!("usage: mexc-spread [paper|scan|watch-scan|record|replay|latency|live-check|live] [config.json]");
     }
     let path = args.get(2).map(String::as_str).unwrap_or("config.json");
+    if matches!(mode, "live" | "live-check") {
+        ensure!(
+            args.len() <= 5,
+            "usage: mexc-spread [live|live-check] [config.json] [budget USDT] [symbol]"
+        );
+        let budget = args.get(3).map_or("10", String::as_str);
+        let c = Config::load_live(path, budget)?;
+        return live::run(c, mode == "live-check", args.get(4).map(String::as_str)).await;
+    }
     let c = if mode == "replay" {
         Config::load_replay(path)?
     } else {

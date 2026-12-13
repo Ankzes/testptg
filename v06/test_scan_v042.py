@@ -52,6 +52,22 @@ class Discovery(unittest.TestCase):
     def test_negative_fee(self): self.assertFalse(one({'makerCommission':'-0.1'})[0])
     def test_missing_fee(self): self.assertTrue(one({'makerCommission':None})[0])
     def test_nan(self): self.assertFalse(one(bkw={'askPrice':'NaN'})[0])
+    def test_entry_quantity_uses_bid_and_checks_stop_exit(self):
+        # Bid 100 gives 0.100 units for 10 USDT. Sizing at ask 100.20 would
+        # incorrectly round down to 0.099 and discard the candidate.
+        self.assertTrue(one({'baseSizePrecision':'0.100'})[0])
+        symbol='ACTIVEUSDT'
+        cfg=dict(CFG,position_stop_bps='100')
+        data={symbol:meta(quoteAmountPrecisionMarket='9.91')}
+        markets,counts=m.discover([symbol],data,{}, {symbol:book()},cfg)
+        self.assertEqual((markets,counts['budget']),([],1))
+
+    def test_shallow_bbo_does_not_inflate_flow(self):
+        required=m.entry_depth(CFG)
+        self.assertEqual(required,D(30))
+        self.assertEqual(m.flow_ratio(D(60),D('0.01'),required),D(2))
+        self.assertEqual(m.flow_ratio(D(60),D(60),required),D(1))
+
     def test_shortlist_mixed(self):
         def x(i,net): return m.Market(f'S{i}USDT',D(20),D(net),D(100),D(i),D(0),D(0),D(0))
         markets=[x(i,2) for i in range(10)]+[x(i,-2) for i in range(10,20)]
@@ -77,6 +93,13 @@ class Probe(unittest.TestCase):
     def test_lagged(self): self.assertEqual(self.classify(lagged=1)[0],'UNAVAILABLE')
     def test_wide_technical(self): self.assertEqual(self.classify(median_spread_bps='200')[0],'TECHNICAL')
     def test_depth_technical(self): self.assertEqual(self.classify(p10_depth_usdt='1')[0],'TECHNICAL')
+    def test_entry_depth_multiple_is_used_without_blocking_technical_trials(self):
+        kind,reasons,details=self.classify(p10_depth_usdt='20')
+        self.assertEqual(kind,'TECHNICAL')
+        self.assertIsNotNone(details)
+        self.assertIn('30 USDT',reasons[0])
+        self.assertEqual(self.classify(p10_depth_usdt='30')[0],'STRATEGY')
+
     def test_no_fees(self): self.assertEqual(self.classify(maker_public=None)[0],'STRATEGY')
     def test_missing_fee_fallback(self): self.assertEqual(m.classify(r(maker_public=None),m.paper_config(dict(CFG,maker_fee_paper='0.001')),20)[0],'TECHNICAL')
     def test_public_fee_overrides_floor(self): self.assertEqual(m.classify(r(maker_public='0',median_spread_bps='3'),m.paper_config(dict(CFG,maker_fee_paper='0.001')),20)[0],'STRATEGY')
