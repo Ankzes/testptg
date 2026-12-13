@@ -1,0 +1,82 @@
+test_api_original_shape (test_upgrade.A01Compatibility.test_api_original_shape) ... ok
+test_api_repaired_shape (test_upgrade.A01Compatibility.test_api_repaired_shape) ... ok
+test_double_patch_fails (test_upgrade.A01Compatibility.test_double_patch_fails) ... ok
+test_fail_closed_anchor (test_upgrade.A01Compatibility.test_fail_closed_anchor) ... ok
+test_main_formatted (test_upgrade.A01Compatibility.test_main_formatted) ... ok
+test_preserve_signature_guard (test_upgrade.A02Rules.test_preserve_signature_guard) ... ok
+test_regression_fixture_written (test_upgrade.A02Rules.test_regression_fixture_written) ... ok
+test_shared_parser (test_upgrade.A02Rules.test_shared_parser) ... ok
+test_st_explicit_false (test_upgrade.A02Rules.test_st_explicit_false) ... ok
+test_zero_minimum (test_upgrade.A02Rules.test_zero_minimum) ... ok
+test_duplicate_before_bridge (test_upgrade.A03L2Sequence.test_duplicate_before_bridge) ... ok
+test_gap (test_upgrade.A03L2Sequence.test_gap) ... ok
+test_overlap_after_bridge (test_upgrade.A03L2Sequence.test_overlap_after_bridge) ... ok
+test_quiet_no_publish (test_upgrade.A03L2Sequence.test_quiet_no_publish) ... ok
+test_random_sequences (test_upgrade.A03L2Sequence.test_random_sequences) ... ok
+test_concurrent_snapshot_branch (test_upgrade.A04SnapshotBuffer.test_concurrent_snapshot_branch) ... ok
+test_documented_bootstrap (test_upgrade.A04SnapshotBuffer.test_documented_bootstrap) ... ok
+test_no_partial_publish (test_upgrade.A04SnapshotBuffer.test_no_partial_publish) ... ok
+test_old_event_not_fresh (test_upgrade.A04SnapshotBuffer.test_old_event_not_fresh) ... ok
+test_retry_and_bound (test_upgrade.A04SnapshotBuffer.test_retry_and_bound) ... ok
+test_gap (test_upgrade.A05FeedQualification.test_gap) ... ok
+test_good (test_upgrade.A05FeedQualification.test_good) ... ok
+test_lag (test_upgrade.A05FeedQualification.test_lag) ... ok
+test_missing (test_upgrade.A05FeedQualification.test_missing) ... ok
+test_no_trade (test_upgrade.A05FeedQualification.test_no_trade) ... ok
+test_no_warmup (test_upgrade.A05FeedQualification.test_no_warmup) ... ok
+test_reset (test_upgrade.A05FeedQualification.test_reset) ... ok
+test_sparse_depth (test_upgrade.A05FeedQualification.test_sparse_depth) ... ok
+test_stale (test_upgrade.A05FeedQualification.test_stale) ... ok
+test_bad_fee (test_upgrade.A06FinancialMath.test_bad_fee) ... ok
+test_decimal_fee_math (test_upgrade.A06FinancialMath.test_decimal_fee_math) ... ok
+test_depth (test_upgrade.A06FinancialMath.test_depth) ... ok
+test_high_public_fee_rejects (test_upgrade.A06FinancialMath.test_high_public_fee_rejects) ... ok
+test_high_spread (test_upgrade.A06FinancialMath.test_high_spread) ... ok
+test_invalid_budget (test_upgrade.A06FinancialMath.test_invalid_budget) ... ok
+test_invalid_public_fee_rejects (test_upgrade.A06FinancialMath.test_invalid_public_fee_rejects) ... ok
+test_low_net (test_upgrade.A06FinancialMath.test_low_net) ... ok
+test_normal_config (test_upgrade.A06FinancialMath.test_normal_config) ... ok
+test_public_fee_floor (test_upgrade.A06FinancialMath.test_public_fee_floor) ... ok
+test_bad_rows (test_upgrade.A07ScanRank.test_bad_rows) ... ok
+test_intersection (test_upgrade.A07ScanRank.test_intersection) ... ok
+test_no_candidates (test_upgrade.A07ScanRank.test_no_candidates) ... ok
+test_parse (test_upgrade.A07ScanRank.test_parse) ... ok
+test_probe_wrong_symbol (test_upgrade.A07ScanRank.test_probe_wrong_symbol) ... ok
+test_worst_case_rank (test_upgrade.A07ScanRank.test_worst_case_rank) ... ok
+test_auto_picks_only_valid (test_upgrade.A08IntegrationMock.test_auto_picks_only_valid) ... 
+[scan cycle 1/1]
+  snapshot 1: 2 eligible candidates
+  snapshot 2: 2 eligible candidates
+  snapshot 3: 2 eligible candidates
+  QUIETUSDT: REJECT | {"symbol": "QUIETUSDT", "seconds": 20, "books": 2, "warmed": 60, "buys": 8, "sells": 9, "lagged": 0, "resets": 0, "generation": 1, "first_update_ms": 400, "latest_age_ms": 100, "max_gap_ms": 1000, "median_spread_bps": "65", "p10_spread_bps": "55", "p90_spread_bps": "75", "p10_depth_usdt": "120"} | insufficient synchronized depth updates; invalid update counts
+  GOODUSDT: PASS | {"symbol": "GOODUSDT", "seconds": 20, "books": 80, "warmed": 60, "buys": 8, "sells": 9, "lagged": 0, "resets": 0, "generation": 1, "first_update_ms": 400, "latest_age_ms": 100, "max_gap_ms": 1000, "median_spread_bps": "65", "p10_spread_bps": "55", "p90_spread_bps": "75", "p10_depth_usdt": "120"} | 
+  final check GOODUSDT: PASS | 
+  selected paper fee assumptions: maker=0.001, taker=0.001
+ok
+test_none_does_not_relax (test_upgrade.A08IntegrationMock.test_none_does_not_relax) ... 
+[scan cycle 1/1]
+  snapshot 1: 0 eligible candidates
+  snapshot 2: 0 eligible candidates
+  snapshot 3: 0 eligible candidates
+  no stable REST candidates
+ok
+test_paper_process_and_state (test_upgrade.A08IntegrationMock.test_paper_process_and_state) ... PAPER ONLY: GOODUSDT, separate state: /tmp/tmpdxkszssa/paper-runs/GOODUSDT-b039zp4_
+PAPER ONLY: GOODUSDT, separate state: /tmp/tmpdxkszssa/paper-runs/GOODUSDT-mq1ujklu
+ok
+test_public_env (test_upgrade.A08IntegrationMock.test_public_env) ... ok
+test_subprocess_failure (test_upgrade.A08IntegrationMock.test_subprocess_failure) ... ok
+test_build_checksum (test_upgrade.A09DeploymentIsolation.test_build_checksum) ... ok
+test_copy_no_overwrite (test_upgrade.A09DeploymentIsolation.test_copy_no_overwrite) ... ok
+test_invalid_source_no_destination (test_upgrade.A09DeploymentIsolation.test_invalid_source_no_destination) ... ok
+test_reject_secrets_in_paper_config (test_upgrade.A09DeploymentIsolation.test_reject_secrets_in_paper_config) ... ok
+test_build_gate_order (test_upgrade.A10Packaging.test_build_gate_order) ... ok
+test_no_live_cli_in_supervisor (test_upgrade.A10Packaging.test_no_live_cli_in_supervisor) ... ok
+test_probe_limits (test_upgrade.A10Packaging.test_probe_limits) ... ok
+test_python_syntax (test_upgrade.A10Packaging.test_python_syntax) ... ok
+test_shell_syntax (test_upgrade.A10Packaging.test_shell_syntax) ... ok
+
+----------------------------------------------------------------------
+Ran 59 tests in 1.930s
+
+OK
+Created /tmp/tmpm400cqgl/new; original unchanged. Run build-and-check.sh next.

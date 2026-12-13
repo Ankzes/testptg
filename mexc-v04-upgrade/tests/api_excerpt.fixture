@@ -1,0 +1,100 @@
+use crate::model::*;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use hmac::{Hmac, Mac};
+use reqwest::{Client, Method};
+use rust_decimal::Decimal as D;
+use serde_json::Value;
+use sha2::Sha256;
+use std::{collections::{HashMap, HashSet}, time::{Duration},sync::{Arc,atomic::{AtomicI64,Ordering}}};
+fn quote_total(v:&Value)->Result<D>{
+let current=v.get("cumulativeQuoteQty");let legacy=v.get("cummulativeQuoteQty");
+match (current,legacy){(Some(a),Some(b))=>{let a=dec(a)?;ensure!(a==dec(b)?,"contradictory quote totals");Ok(a)},(Some(a),None)|(None,Some(a))=>dec(a),(None,None)=>bail!("missing cumulative quote quantity")}
+}
+fn signature(secret:&str,query:&str)->Result<String>{let mut h=Hmac::<Sha256>::new_from_slice(secret.as_bytes())?;h.update(query.as_bytes());Ok(hex::encode(h.finalize().into_bytes()))}
+#[derive(Clone)]
+pub struct Api{http:Client,key:Option<String>,secret:Option<String>,offset:i64,base_url:String,blocked_until:Arc<AtomicI64>}
+impl Api {
+pub fn new(auth:bool)->Result<Self>{
+let (key,secret)=if auth{(Some(std::env::var("MEXC_API_KEY").context("MEXC_API_KEY missing")?),Some(std::env::var("MEXC_API_SECRET").context("MEXC_API_SECRET missing")?))}else{(None,None)};
+if auth {ensure!(!key.as_ref().unwrap().trim().is_empty()&&!secret.as_ref().unwrap().trim().is_empty(),"empty API credentials");}
+Ok(Self{http:Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(3)).pool_idle_timeout(Duration::from_secs(90)).tcp_nodelay(true).no_proxy().redirect(reqwest::redirect::Policy::none()).build()?,key,secret,offset:0,base_url:"https://api.mexc.com".into(),blocked_until:Arc::new(AtomicI64::new(0))})
+}
+async fn request(&self,method:Method,path:&str,mut params:Vec<(&str,String)>,signed:bool)->Result<Value>{
+ensure!(now_ms()>=self.blocked_until.load(Ordering::Relaxed),"MEXC REST rate-limit cooldown; do not retry yet");
+if signed{params.push(("recvWindow","5000".into()));params.push(("timestamp",(now_ms()+self.offset).to_string()));}
+let mut q = { let mut q=url::form_urlencoded::Serializer::new(String::new()); for (k,v) in params {q.append_pair(k,&v);} q.finish() };
+if signed {let sig=signature(self.secret.as_ref().context("missing secret")?,&q)?;q.push_str("&signature=");q.push_str(&sig);}
+let mut req=self.http.request(method,format!("{}{path}?{q}",self.base_url));
+if signed{req=req.header("X-MEXC-APIKEY",self.key.as_ref().context("missing key")?.as_str());}
+// Strip URL (which includes a signature) from any network error.
+let mut res=req.send().await.map_err(|e|anyhow!("{path}: {}",e.without_url()))?;
+let status=res.status();
+if matches!(status.as_u16(),418|429){let seconds=res.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<i64>().ok()).unwrap_or(if status.as_u16()==418{60}else{15}).clamp(10,3600);self.blocked_until.fetch_max(now_ms()+seconds*1000,Ordering::Relaxed);bail!("{path}: HTTP {status}; rate-limited for at least {seconds}s; reconcile outstanding orders manually if necessary");}
+let mut bytes=Vec::new();
+while let Some(chunk)=res.chunk().await.map_err(|e|anyhow!("{path}: {}",e.without_url()))?{ensure!(bytes.len()+chunk.len()<=16*1024*1024,"{path}: oversized response");bytes.extend_from_slice(&chunk);}
+let v:Value=serde_json::from_slice(&bytes).with_context(||format!("{path}: invalid JSON, HTTP {status}"))?;
+if !status.is_success(){bail!("{path}: HTTP {status}, exchange code {}",v.get("code").unwrap_or(&Value::Null));}
+if let Some(code)=v.get("code"){ensure!(code==&serde_json::json!(0)||code==&serde_json::json!(200)||code=="0"||code=="200","{path}: exchange code {code}");}
+Ok(v)
+}
+pub async fn listen_create(&self)->Result<String>{let v=self.request(Method::POST,"/api/v3/userDataStream",vec![],true).await?;letk=v["listenKey"].as_str().context("missing listenKey")?;ensure!(!k.is_empty()&&k.len()<=256&&k.chars().all(|c|c.is_ascii_alphanumeric()),"invalid listenKey");Ok(k.into())}
+pub async fn listen_renew(&self,key:&str)->Result<()>{self.request(Method::PUT,"/api/v3/userDataStream",vec![("listenKey",key.into())],true).await?;Ok(())}
+pub async fn listen_close(&self,key:&str)->Result<()>{self.request(Method::DELETE,"/api/v3/userDataStream",vec![("listenKey",key.into())],true).await?;Ok(())}
+pub async fn public(&self,path:&str,p:Vec<(&str,String)>)->Result<Value>{self.request(Method::GET,path,p,false).await}
+pub async fn sync(&mut self)->Result<()> {let t=now_ms();let v=self.public("/api/v3/time",vec![]).await?;let end=now_ms();let server=v["serverTime"].as_i64().context("serverTime")?;self.offset=server-(t+end)/2;ensure!(self.offset.unsigned_abs()<1000,"VPS clock offset {} ms; fix NTP",self.offset);tracing::info!(rtt_ms=end-t,offset_ms=self.offset,"REST clock check");Ok(())}
+pub async fn rules(&self,s:&str)->Result<Rules>{
+let v=self.public("/api/v3/exchangeInfo",vec![("symbol",s.into())]).await?;
+let x=v["symbols"].as_array().and_then(|a|a.iter().find(|x|x["symbol"]==s)).context("symbol not found")?;
+ensure!(x["quoteAsset"]=="USDT"&&x["isSpotTradingAllowed"]==true,"symbol not API spot tradable");
+ensure!(x["status"]=="1"||x["status"]==1||x["status"]=="ENABLED","symbol not online");
+ensure!(x["st"]!=true && x["st"]!="true","special-treatment symbol rejected");
+if let Some(side)=x.get("tradeSideType"){ensure!(side=="1"||side==1,"symbol side restricted");}
+let types=x["orderTypes"].as_array().context("orderTypes")?;
+ensure!(types.iter().any(|a|a=="LIMIT_MAKER")&&types.iter().any(|a|a=="MARKET"),"LIMIT_MAKER/MARKET required");
+let prec=|k:&str|->Result<D>{let n=x[k].as_u64().context("precision missing")?;ensure!(n<=18,"precision too high");Ok(D::new(1,nas u32))};
+let mut tick=prec("quotePrecision")?;let mut step=prec("baseAssetPrecision")?;
+let mut min_qty=dec(&x["baseSizePrecision"])?;let mut min_notional=dec(&x["quoteAmountPrecision"])?;
+if let Some(filters)=x["filters"].as_array(){for f in filters{match f["filterType"].as_str().unwrap_or(""){
+"PRICE_FILTER"=>{let v=dec(&f["tickSize"])?;if v>D::ZERO{tick=v;}},
+"LOT_SIZE"=>{let v=dec(&f["stepSize"])?;if v>D::ZERO{step=v;}min_qty=min_qty.max(dec(&f["minQty"])?);},
+"MIN_NOTIONAL"|"NOTIONAL"=>{min_notional=min_notional.max(dec(&f["minNotional"])?);},_=>{}}}}
+let market_min=if x.get("quoteAmountPrecisionMarket").is_some(){dec(&x["quoteAmountPrecisionMarket"])?}else{min_notional};
+ensure!(tick>D::ZERO&&step>D::ZERO&&min_qty>D::ZERO&&min_notional>D::ZERO&&market_min>=D::ZERO,"bad symbol rules");
+Ok(Rules{base:x["baseAsset"].as_str().context("baseAsset")?.into(),tick,step,min_qty,min_notional,market_min})
+}
+pub async fn fees(&self,s:&str)->Result<Fees>{let v=self.request(Method::GET,"/api/v3/tradeFee",vec![("symbol",s.into())],true).await?;let f=Fees{maker:dec(&v["data"]["makerCommission"])?,taker:dec(&v["data"]["takerCommission"])?};ensure!(f.maker>=D::ZERO&&f.taker>=D::ZERO&&f.maker<d("0.05")&&f.taker<d("0.05"),"unexpected fees");Ok(f)}
+pub async fn wallet(&self,base:&str)->Result<Wallet>{
+let v=self.request(Method::GET,"/api/v3/account",vec![],true).await?;ensure!(v["canTrade"]==true,"account cannot trade");
+let mut w=Wallet{cash:D::ZERO,base:D::ZERO,free_cash:D::ZERO,free_base:D::ZERO};
+for b in v["balances"].as_array().context("balances")? {let f=dec(&b["free"])?;let l=dec(&b["locked"])?;ensure!(f>=D::ZERO&&l>=D::ZERO,"negative balance");match b["asset"].as_str(){Some("USDT")=>{w.cash=f+l;w.free_cash=f;},Some(a) if a==base=>{w.base=f+l;w.free_base=f;},_=>{ensure!(f+l==D::ZERO,"dedicated account required: other asset present");}}}Ok(w)
+}
+pub async fn open(&self,s:&str)->Result<Vec<Value>>{let p=if s.is_empty(){vec![]}else{vec![("symbol",s.into())]};let v=self.request(Method::GET,"/api/v3/openOrders",p,true).await?;Ok(v.as_array().context("open orders")?.clone())}
+pub async fn submit(&self,s:&str,o:&Order,test:bool)->Result<()> {
+ensure!(test||cfg!(feature="live-trading"),"real submission disabled in default audit build");
+let mut p=vec![("symbol",s.into()),("side",o.side.as_str().into()),("type",if o.market{"MARKET"}else{"LIMIT_MAKER"}.into()),("quantity",fmt(o.qty)),("newClientOrderId",o.id.clone())];
+if !o.market{p.push(("price",fmt(o.price)));}
+let v=self.request(Method::POST,if test{"/api/v3/order/test"}else{"/api/v3/order"},p,true).await?;
+if !test{ensure!(v.get("orderId").is_some(),"missing order acknowledgement");}Ok(())
+}
+pub async fn query(&self,s:&str,o:&mut Order)->Result<()> {let v=self.request(Method::GET,"/api/v3/order",vec![("symbol",s.into()),("origClientOrderId",o.id.clone())],true).await?;
+ensure!(v["symbol"]==s && v["side"]==o.side.as_str() && v["clientOrderId"]==o.id.as_str(),"order response mismatch");
+let status=v["status"].as_str().context("order status")?;
+ensure!(matches!(status,"NEW"|"PARTIALLY_FILLED"|"FILLED"|"CANCELED"|"PARTIALLY_CANCELED"|"EXPIRED"|"REJECTED"),"unknown status {status}");
+let done=dec(&v["executedQty"])?;let quote=quote_total(&v)?;
+ensure!(done>=o.done&&done<=o.qty&&quote>=o.quote && (done==D::ZERO)==(quote==D::ZERO),"order cumulative mismatch");
+ensure!(status!="FILLED"||done==o.qty,"FILLED quantity mismatch");o.done=done;o.quote=quote;o.status=status.into();Ok(())
+}
+pub async fn cancel(&self,s:&str,id:&str)->Result<()> {ensure!(cfg!(feature="live-trading"),"real cancellation disabled in defaultaudit build");self.request(Method::DELETE,"/api/v3/order",vec![("symbol",s.into()),("origClientOrderId",id.into())],true).await?;Ok(())}
+pub async fn reconcile_cancel(&self,s:&str,o:&mut Order)->Result<()> {if self.query(s,o).await.is_ok()&&o.terminal(){return Ok(());}let _=self.cancel(s,&o.id).await;for _ in 0..3{tokio::time::sleep(Duration::from_millis(450)).await;if self.query(s,o).await.is_ok()&&o.terminal(){return Ok(());}}bail!("unresolved order {}; inspect exchange manually",o.id)}
+pub async fn candidates(&self,c:&Config)->Result<Vec<(D,String,D,D,D)>> {
+let allowed=self.public("/api/v3/defaultSymbols",vec![]).await?;let allowed:HashSet<&str>=allowed["data"].as_array().context("default symbols")?.iter().filter_map(Value::as_str).collect();
+let vols=self.public("/api/v3/ticker/24hr",vec![]).await?;let vols:HashMap<&str,D>=vols.as_array().context("24hr list")?.iter().filter_map(|x|Some((x["symbol"].as_str()?,dec(&x["quoteVolume"]).ok()?))).collect();
+let books=self.public("/api/v3/ticker/bookTicker",vec![]).await?;let mut rows=Vec::new();
+for x in books.as_array().context("book list")? {let Some(s)=x["symbol"].as_str() else{continue};if !s.ends_with("USDT")||!allowed.contains(s)||["2LUSDT","2SUSDT","3LUSDT","3SUSDT","5LUSDT","5SUSDT"].iter().any(|a|s.ends_with(*a)){continue;}
+let v=vols.get(s).copied().unwrap_or_default();if v<d("100000"){continue;}
+let (Ok(bid),Ok(ask),Ok(bq),Ok(aq))=(dec(&x["bidPrice"]),dec(&x["askPrice"]),dec(&x["bidQty"]),dec(&x["askQty"]))else{continue};if bid<=D::ZERO||ask<=bid||bq<=D::ZERO||aq<=D::ZERO{continue;}
+let depth=(bid*bq).min(ask*aq);let spread=(ask-bid)/bid*D::from(10000);let net=(ask*(D::ONE-c.maker_fee_paper)/(bid*(D::ONE+c.maker_fee_paper))-D::ONE)*D::from(10000);
+if depth<c.order_usdt*c.min_depth_multiple||spread>c.max_spread_bps||net<c.min_net_bps{continue;}rows.push((net,s.to_string(),spread,depth,v));
+}rows.sort_by(|a,b|b.0.cmp(&a.0));Ok(rows)
+}
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=MEXC spread bot (REAL ORDERS)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mexcbot
+Group=mexcbot
+WorkingDirectory=/opt/mexc-spread
+EnvironmentFile=/etc/mexc-spread/live.env
+ExecStart=/opt/mexc-spread/target/release/mexc-spread live config.json
+Restart=no
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/mexc-spread/state
+
+# Intentionally no [Install] section. Do not start automatically on boot.

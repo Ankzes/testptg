@@ -1,0 +1,59 @@
+test_active_beats_wide_and_final_recheck (test_scanner.Integration.test_active_beats_wide_and_final_recheck) ... ok
+test_final_recheck_rejects (test_scanner.Integration.test_final_recheck_rejects) ... ok
+test_no_active_no_probe (test_scanner.Integration.test_no_active_no_probe) ... ok
+test_rate_limit_stops (test_scanner.Integration.test_rate_limit_stops) ... ok
+test_no_public_maker_changes_to_original (test_scanner.RealProcess.test_no_public_maker_changes_to_original) ... ok
+test_probe_debug_diagnostics (test_scanner.RealProcess.test_probe_debug_diagnostics) ... ok
+test_public_probe_subprocess_no_secrets (test_scanner.RealProcess.test_public_probe_subprocess_no_secrets) ... ok
+test_user_rejected_counts (test_scanner.RealProcess.test_user_rejected_counts) ... ok
+test_activity_empty (test_scanner.Scanner.test_activity_empty) ... ok
+test_activity_future (test_scanner.Scanner.test_activity_future) ... ok
+test_activity_invalid (test_scanner.Scanner.test_activity_invalid) ... ok
+test_activity_old (test_scanner.Scanner.test_activity_old) ... ok
+test_activity_rank (test_scanner.Scanner.test_activity_rank) ... ok
+test_activity_sides (test_scanner.Scanner.test_activity_sides) ... ok
+test_bad_order_types (test_scanner.Scanner.test_bad_order_types) ... ok
+test_checksum (test_scanner.Scanner.test_checksum) ... ok
+test_crossed (test_scanner.Scanner.test_crossed) ... ok
+test_discovery_only_allowed (test_scanner.Scanner.test_discovery_only_allowed) ... ok
+test_duplicate_symbol (test_scanner.Scanner.test_duplicate_symbol) ... ok
+test_fee_floor (test_scanner.Scanner.test_fee_floor) ... ok
+test_get_only_allowlist (test_scanner.Scanner.test_get_only_allowlist) ... ok
+test_higher_fee (test_scanner.Scanner.test_higher_fee) ... ok
+test_http_rate_limit (test_scanner.Scanner.test_http_rate_limit) ... ok
+test_market_min (test_scanner.Scanner.test_market_min) ... ok
+test_market_required (test_scanner.Scanner.test_market_required) ... ok
+test_min_qty (test_scanner.Scanner.test_min_qty) ... ok
+test_missing_public_fee (test_scanner.Scanner.test_missing_public_fee) ... ok
+test_negative_fee (test_scanner.Scanner.test_negative_fee) ... ok
+test_paused (test_scanner.Scanner.test_paused) ... ok
+test_probe_fee_missing (test_scanner.Scanner.test_probe_fee_missing) ... ok
+test_probe_pass (test_scanner.Scanner.test_probe_pass) ... ok
+test_probe_rate_limit (test_scanner.Scanner.test_probe_rate_limit) ... ok
+test_probe_reconnect (test_scanner.Scanner.test_probe_reconnect) ... ok
+test_probe_stale (test_scanner.Scanner.test_probe_stale) ... ok
+test_probe_wrong_symbol (test_scanner.Scanner.test_probe_wrong_symbol) ... ok
+test_probe_zero_books (test_scanner.Scanner.test_probe_zero_books) ... ok
+test_shortlist_activity_proxy (test_scanner.Scanner.test_shortlist_activity_proxy) ... ok
+test_side_restricted (test_scanner.Scanner.test_side_restricted) ... ok
+test_st (test_scanner.Scanner.test_st) ... ok
+test_tiny_depth (test_scanner.Scanner.test_tiny_depth) ... ok
+test_tokenized_explicit (test_scanner.Scanner.test_tokenized_explicit) ... ok
+test_tokenized_id (test_scanner.Scanner.test_tokenized_id) ... ok
+test_tokenized_name (test_scanner.Scanner.test_tokenized_name) ... ok
+test_too_narrow (test_scanner.Scanner.test_too_narrow) ... ok
+test_too_wide (test_scanner.Scanner.test_too_wide) ... ok
+test_unknown_fee_default_floor (test_scanner.Scanner.test_unknown_fee_default_floor) ... ok
+test_unknown_st (test_scanner.Scanner.test_unknown_st) ... ok
+test_volume_low (test_scanner.Scanner.test_volume_low) ... ok
+test_volume_nan (test_scanner.Scanner.test_volume_nan) ... ok
+test_volume_null (test_scanner.Scanner.test_volume_null) ... ok
+test_zero_minimum_valid (test_scanner.Scanner.test_zero_minimum_valid) ... ok
+
+----------------------------------------------------------------------
+Ran 51 tests in 0.935s
+
+OK
+
+Additional local checks: py_compile PASS; CLI --help PASS.
+Live API check: curl exit 6 (DNS could not resolve api.mexc.com). No real network test or Rust rebuild performed.

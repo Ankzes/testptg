@@ -1,0 +1,9 @@
+----------------------------------------------------------------------
+Ran 111 tests in 2.886s
+
+OK
+
+Python syntax: OK
+CLI --help: OK
+Live MEXC: not run, DNS resolution failed in development container.
+Rust: unchanged; no compiler verification in this environment.

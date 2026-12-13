@@ -1,0 +1,55 @@
+test_budget_random_10000 (test_reference.Reference.test_budget_random_10000) ... ok
+test_buy_base_fee (test_reference.Reference.test_buy_base_fee) ... ok
+test_buy_quote_fee (test_reference.Reference.test_buy_quote_fee) ... ok
+test_config (test_reference.Reference.test_config) ... ok
+test_exit_random_10000 (test_reference.Reference.test_exit_random_10000) ... ok
+test_gap_loss_exceeds_stop (test_reference.Reference.test_gap_loss_exceeds_stop) ... ok
+test_hmac (test_reference.Reference.test_hmac) ... ok
+test_negative_edge (test_reference.Reference.test_negative_edge) ... ok
+test_paper_roundtrip (test_reference.Reference.test_paper_roundtrip) ... ok
+test_partial (test_reference.Reference.test_partial) ... ok
+test_positive_edge (test_reference.Reference.test_positive_edge) ... ok
+test_reserve (test_reference.Reference.test_reserve) ... ok
+test_risk_budget (test_reference.Reference.test_risk_budget) ... ok
+test_round_ceil (test_reference.Reference.test_round_ceil) ... ok
+test_round_floor (test_reference.Reference.test_round_floor) ... ok
+test_sell (test_reference.Reference.test_sell) ... ok
+test_source_guards (test_reference.Reference.test_source_guards) ... ok
+test_stale (test_reference.Reference.test_stale) ... ok
+test_stop_above (test_reference.Reference.test_stop_above) ... ok
+test_stop_exact (test_reference.Reference.test_stop_exact) ... ok
+test_target (test_reference.Reference.test_target) ... ok
+test_wrong_inventory (test_reference.Reference.test_wrong_inventory) ... ok
+test_zero_cancel (test_reference.Reference.test_zero_cancel) ... ok
+test_zero_cancel_changed (test_reference.Reference.test_zero_cancel_changed) ... ok
+test_bad_qty (test_v03_reference.L2Tests.test_bad_qty) ... ok
+test_bridge (test_v03_reference.L2Tests.test_bridge) ... ok
+test_crossed (test_v03_reference.L2Tests.test_crossed) ... ok
+test_delete_replace (test_v03_reference.L2Tests.test_delete_replace) ... ok
+test_gap (test_v03_reference.L2Tests.test_gap) ... ok
+test_old_ignored (test_v03_reference.L2Tests.test_old_ignored) ... ok
+test_overlap_after_bridge (test_v03_reference.L2Tests.test_overlap_after_bridge) ... ok
+test_random_sequences (test_v03_reference.L2Tests.test_random_sequences) ... ok
+test_consume_once (test_v03_reference.QueueTests.test_consume_once) ... ok
+test_latency (test_v03_reference.QueueTests.test_latency) ... ok
+test_no_guess_off_best (test_v03_reference.QueueTests.test_no_guess_off_best) ... ok
+test_random_conservation (test_v03_reference.QueueTests.test_random_conservation) ... ok
+test_through_volume (test_v03_reference.QueueTests.test_through_volume) ... ok
+test_wrong_side (test_v03_reference.QueueTests.test_wrong_side) ... ok
+test_boundary (test_v03_reference.SignalTests.test_boundary) ... ok
+test_drop (test_v03_reference.SignalTests.test_drop) ... ok
+test_sell_pressure (test_v03_reference.SignalTests.test_sell_pressure) ... ok
+test_warmup (test_v03_reference.SignalTests.test_warmup) ... ok
+
+----------------------------------------------------------------------
+Ran 42 tests in 0.174s
+
+OK
+
+-- Cargo execution attempt --
+bash: line 130: cargo: command not found
+
+-- Static file validation --
+PASS: Cargo.toml, config.json, four nonempty Protobuf fixtures
+Rust test annotations: 38
+PASS: verify.sh shell syntax

@@ -1,0 +1,15 @@
+MEXC v0.5 Adaptive Paper — local verification
+Actual command: python3 -m unittest -q test_scanner test_scan_v042 test_adaptive
+----------------------------------------------------------------------
+Ran 161 tests in 4.300s
+
+OK
+111 previous tests + 50 new tests.
+PASS: python3 -m py_compile adaptive_paper.py patch_hold.py
+PASS: bash -n install.sh
+PASS: --help executed
+PASS: repeated install.sh in temporary mock project; Cargo.toml, config.json, scan_v042.py, existing binary all SHA256 unchanged.
+First integration run: 1 failure, fake Python subprocess imported environment-specific site hooks and was interrupted during initialization. Test fixture changed to launch Python -S; subsequent full test runs passed. Real subprocess logic was not altered to hide failure.
+NO RUN: cargo fmt/check/test/clippy/build for optional Rust patch; compiler/full VPS main.rs unavailable.
+NO RUN: MEXC live public feed / actual VPS trading in this environment.
+NO RUN: live orders. No account keys.
