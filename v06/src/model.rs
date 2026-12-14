@@ -241,6 +241,7 @@ impl Default for Quality {
 }
 #[derive(Clone, Debug)]
 pub struct Book {
+    pub next_bid: Option<(D, D)>,
     pub bid: D,
     pub ask: D,
     pub bid_qty: D,
@@ -390,6 +391,33 @@ pub fn entry(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet) -> Option<(D, 
 }
 pub fn entry_at(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet) -> Option<(D, D)> {
     let p = quote_edge_at(c, r, f, b)?;
+    size_entry(c, r, f, b, w, p)
+}
+
+pub fn live_buy_ceiling(c: &Config, f: Fees, b: &Book) -> D {
+    let edge_limit =
+        b.ask * (D::ONE - f.maker) / ((D::ONE + f.maker) * (D::ONE + bps(c.min_net_bps)));
+    edge_limit.min(b.bid * (D::ONE + bps(D::from(20))))
+}
+
+pub fn live_entry(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet) -> Option<(D, D)> {
+    let bid = quote_edge(c, r, f, b)?;
+    let midpoint = bid + (b.ask - bid) / D::TWO;
+    let limit = live_buy_ceiling(c, f, b).min(midpoint);
+    let price = floor(limit, r.tick);
+    if price > bid
+        && price <= limit
+        && price < b.ask
+        && b.ask * (D::ONE - f.maker) >= price * (D::ONE + f.maker) * (D::ONE + bps(c.min_net_bps))
+    {
+        if let Some(improved) = size_entry(c, r, f, b, w, price) {
+            return Some(improved);
+        }
+    }
+    size_entry(c, r, f, b, w, bid)
+}
+
+fn size_entry(c: &Config, r: &Rules, f: Fees, b: &Book, w: Wallet, p: D) -> Option<(D, D)> {
     // Cap worst-case debit, including maker fee, not only order notional.
     let budget = c.order_usdt.min(w.free_cash);
     let q = floor(budget / (D::ONE + f.maker) / p, r.step);
@@ -482,6 +510,7 @@ mod tests {
     use super::*;
     fn book() -> Book {
         Book {
+            next_bid: None,
             bid: d("100"),
             ask: d("100.5"),
             bid_qty: d("2"),
@@ -588,6 +617,41 @@ mod tests {
         assert_eq!(floor(d("1.239"), d("0.01")), d("1.23"));
         assert_eq!(ceil(d("1.231"), d("0.01")), d("1.24"));
     }
+    #[test]
+    fn live_improvement_respects_tick_edge_and_cash() {
+        let c = Config::load_live("config.json", "10").unwrap();
+        let wallet = Wallet {
+            cash: d("1000"),
+            free_cash: d("1000"),
+            base: D::ZERO,
+            free_base: D::ZERO,
+        };
+        let mut b = book();
+        let mut f = Fees {
+            maker: D::ZERO,
+            taker: d("0.001"),
+        };
+        let r = rules();
+        let price = |b: &Book, f: Fees| {
+            let (p, q) = live_entry(&c, &r, f, b, wallet).unwrap();
+            assert!(p < b.ask && p * q * (D::ONE + f.maker) <= c.capital);
+            assert!(
+                b.ask * (D::ONE - f.maker)
+                    >= p * (D::ONE + f.maker) * (D::ONE + bps(c.min_net_bps))
+            );
+            p
+        };
+        assert_eq!(price(&b, f), d("100.20"));
+        b.ask = d("100.25");
+        assert_eq!(price(&b, f), d("100.12"));
+        f.maker = d("0.001");
+        assert_eq!(price(&b, f), d("100.03"));
+        b.ask = d("100.01");
+        assert!(live_entry(&c, &r, f, &b, wallet).is_none());
+        f.maker = D::ZERO;
+        assert_eq!(price(&b, f), b.bid);
+    }
+
     #[test]
     fn fees_and_spread() {
         let c = Config::load("config.json").unwrap();
@@ -784,6 +848,7 @@ mod audit_tests {
             market_min: D::ONE,
         };
         let b = Book {
+            next_bid: None,
             bid: d("100"),
             ask: d("100.5"),
             bid_qty: d("10"),

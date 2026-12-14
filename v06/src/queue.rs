@@ -57,6 +57,7 @@ mod tests {
     use std::time::Instant;
     fn book() -> Book {
         Book {
+            next_bid: None,
             bid: d("100"),
             ask: d("101"),
             bid_qty: d("2"),

@@ -42,6 +42,7 @@ impl Event {
                 server_ms,
                 quality,
             } => Some(Book {
+                next_bid: None,
                 bid: *bid,
                 ask: *ask,
                 bid_qty: *bid_qty,

@@ -136,7 +136,7 @@ impl Trial<'_> {
     fn entry_matches(&self, order: &Order, generation: u64, wallet: Wallet) -> bool {
         self.book().is_ok_and(|fresh| {
             fresh.generation == generation
-                && entry(self.config, self.rules, self.fees, &fresh, wallet)
+                && live_entry(self.config, self.rules, self.fees, &fresh, wallet)
                     == Some((order.price, order.qty))
         })
     }
@@ -155,6 +155,43 @@ impl Trial<'_> {
                         .is_some_and(|stop| b.bid * (D::ONE - self.fees.taker) <= stop)
                 }
         })
+    }
+
+    fn cancel_reason(&self, order: &Order, generation: u64) -> Option<&'static str> {
+        if order.side == Side::Buy && order.done > D::ZERO {
+            return Some("partial_buy");
+        }
+        let Ok(mut b) = self.book() else {
+            return Some("stale_book");
+        };
+        if b.generation != generation {
+            return Some("book_reset");
+        }
+        if order.side == Side::Sell {
+            return self
+                .position_stop
+                .is_some_and(|stop| b.bid * (D::ONE - self.fees.taker) <= stop)
+                .then_some("position_stop");
+        }
+        if b.ask <= order.price {
+            return Some("ask_crossed");
+        }
+        if b.bid == order.price {
+            b.bid_qty -= order.qty - order.done;
+            if b.bid_qty <= D::ZERO {
+                let Some((price, qty)) = b.next_bid else {
+                    return Some("no_external_bid");
+                };
+                b.bid = price;
+                b.bid_qty = qty;
+            }
+        }
+        if order.price > live_buy_ceiling(self.config, self.fees, &b) {
+            return Some("buy_above_limit");
+        }
+        quote_edge(self.config, self.rules, self.fees, &b)
+            .is_none()
+            .then_some("market_filters")
     }
 
     async fn execute(
@@ -230,13 +267,18 @@ impl Trial<'_> {
             Duration::from_millis(self.config.max_hold_ms.min(20_000))
         };
         let accepting = outcome.is_ok();
+        let mut reason = if accepting {
+            "timeout"
+        } else {
+            "uncertain_submit"
+        };
         while accepting && order.sent.elapsed() < ttl {
             if !*drain {
                 tokio::select! { biased;
                     _ = shutdown.wait() => {
                         *drain = true;
                         tracing::info!("stopping, reconciling active order");
-                        if !order.market { break; }
+                        if !order.market { reason = "shutdown"; break; }
                     },
                     _ = tokio::time::sleep(Duration::from_millis(650)) => {}
                 }
@@ -245,6 +287,7 @@ impl Trial<'_> {
             }
             let previous_done = order.done;
             if let Err(error) = self.api.query(symbol, order).await {
+                reason = "query_failed";
                 tracing::warn!(%error,id=%order.id,"query failed, reconciling");
                 break;
             }
@@ -262,26 +305,13 @@ impl Trial<'_> {
             if order.market {
                 continue;
             }
-            if *drain
-                || self.book().map_or(true, |b| {
-                    b.generation != generation
-                        || if order.side == Side::Buy {
-                            b.ask <= order.price
-                                || b.bid < order.price
-                                || quote_edge(self.config, self.rules, self.fees, &b).is_none()
-                        } else {
-                            !order.market
-                                && self
-                                    .position_stop
-                                    .is_some_and(|stop| b.bid * (D::ONE - self.fees.taker) <= stop)
-                        }
-                })
-                || (order.side == Side::Buy && order.done > D::ZERO)
-            {
+            if let Some(cause) = self.cancel_reason(order, generation) {
+                reason = cause;
                 break;
             }
         }
         if !order.terminal() {
+            tracing::info!(%symbol, id=%order.id, %reason, elapsed_ms=%order.sent.elapsed().as_millis(), "reconciling open order");
             self.api.reconcile_cancel(symbol, order).await?;
             self.store.mark(symbol, Some(order))?;
         }
@@ -628,7 +658,7 @@ async fn attempt(
             "check Spot balances, account changed during scan"
         );
 
-        tracing::info!(symbol=%config.symbol,%price,%qty,maker_fee=%f.maker,taker_fee=%f.taker,max_usdt=%config.capital,"order/test accepted");
+        tracing::info!(symbol=%config.symbol,bid=%b.bid,ask=%b.ask,%price,%qty,maker_fee=%f.maker,taker_fee=%f.taker,max_usdt=%config.capital,"order/test accepted");
         tokio::select! { biased;
             _=shutdown.wait()=>return Ok(Outcome::Stop),
             _=std::future::ready(())=>{}
@@ -744,7 +774,7 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
                 continue;
             }
             last_ms = Some(b.server_ms);
-            if let Some((p, q)) = entry(c, trial.rules, trial.fees, &b, account) {
+            if let Some((p, q)) = live_entry(c, trial.rules, trial.fees, &b, account) {
                 consecutive += 1;
                 if consecutive >= 3 {
                     return Ok::<_, anyhow::Error>(Some((b, p, q)));
@@ -937,8 +967,9 @@ mod execution_tests {
             market_min: D::ONE,
         };
         let b = Book {
-            bid: d("100"),
-            ask: d("100.5"),
+            next_bid: None,
+            bid: d("99.90"),
+            ask: d("100.10"),
             bid_qty: D::ONE,
             ask_qty: D::ONE,
             at: Instant::now(),
@@ -967,10 +998,25 @@ mod execution_tests {
             base: D::ZERO,
             free_base: D::ZERO,
         };
-        let mut buy = t.order(Side::Buy, b.bid, d("0.1"), false);
+        let mut buy = t.order(Side::Buy, d("100"), d("0.1"), false);
         buy.id = "buy".into();
         assert!(t.entry_matches(&buy, 1, w));
         assert!(!t.entry_matches(&buy, 2, w));
+        assert_eq!(t.cancel_reason(&buy, 1), None);
+        tx.send_replace(Some(Book {
+            bid: buy.price,
+            bid_qty: buy.qty,
+            next_bid: Some((b.bid, b.bid_qty)),
+            ..b.clone()
+        }));
+        assert_eq!(t.cancel_reason(&buy, 1), None);
+        tx.send_replace(Some(Book {
+            bid: buy.price,
+            bid_qty: buy.qty,
+            next_bid: Some((d("99.5"), b.bid_qty)),
+            ..b.clone()
+        }));
+        assert_eq!(t.cancel_reason(&buy, 1), Some("buy_above_limit"));
         tx.send_replace(Some(Book {
             bid: d("99.99"),
             ..b.clone()

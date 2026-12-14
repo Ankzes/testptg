@@ -161,6 +161,12 @@ impl Depth {
             warmed: ms - old >= 2000,
         };
         Ok(Book {
+            next_bid: self
+                .bids
+                .iter()
+                .rev()
+                .nth(1)
+                .map(|(&price, &qty)| (price, qty)),
             bid,
             ask,
             bid_qty,
@@ -196,7 +202,10 @@ mod tests {
         assert!(d.book(1000, 1).is_err());
         assert!(!d.apply(&delta(8, 10)).unwrap());
         assert!(d.apply(&delta(9, 11)).unwrap());
-        assert!(d.book(1000, 1).is_ok());
+        assert_eq!(
+            d.book(1000, 1).unwrap().next_bid,
+            Some((D::from(99), D::from(3)))
+        );
         assert!(d.apply(&delta(13, 14)).is_err());
     }
     #[test]

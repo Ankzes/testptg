@@ -4,6 +4,7 @@ use super::*;
 
 fn book(recovered: bool) -> Book {
     Book {
+        next_bid: None,
         bid: d(if recovered { "3.980" } else { "4.000" }),
         ask: d("4.020"),
         bid_qty: d("30"),
