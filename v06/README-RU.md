@@ -48,4 +48,4 @@ python3 v06/adaptive_paper.py --paper
 
 ## Реальный пробный цикл
 
-Отдельная команда live-check проверяет приватный API и использует MEXC order/test. Сборка с MEXC_BUILD_LIVE=1 дополнительно позволяет задать число циклов и попыток реального Spot через bash live.sh. См. [LIVE-RU.md](LIVE-RU.md).
+Отдельная команда live-check проверяет приватный API и использует MEXC order/test. Сборка с MEXC_BUILD_LIVE=1 дополнительно позволяет запустить реальную торговлю на Spot. Команда bash live.sh сразу запускает непрерывную торговлю до 10 USDT без меню. Для остановки нажмите Ctrl+C и дождитесь сверки. См. [LIVE-RU.md](LIVE-RU.md).

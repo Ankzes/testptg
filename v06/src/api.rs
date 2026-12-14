@@ -402,6 +402,13 @@ impl Api {
             .await?;
         Ok(v.as_array().context("open orders")?.clone())
     }
+    pub fn clear_settled_ids(&self) -> Result<()> {
+        self.order_ids
+            .lock()
+            .map_err(|_| anyhow!("order identity lock"))?
+            .clear();
+        Ok(())
+    }
     fn bind_identity(&self, v: &Value, symbol: &str, o: &Order, ack: bool) -> Result<()> {
         let mut ids = self
             .order_ids
@@ -785,6 +792,7 @@ pub(crate) mod mock_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
+            let mut last_id = String::new();
             for (expected, status, body) in responses {
                 let (mut s, _) = listener.accept().unwrap();
                 s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -799,6 +807,10 @@ pub(crate) mod mock_tests {
                 assert!(req.starts_with(expected), "wrong HTTP request");
                 assert!(req.contains("signature="));
                 assert!(req.to_ascii_lowercase().contains("x-mexc-apikey: test-key"));
+                if let Some((_, tail)) = req.split_once("newClientOrderId=") {
+                    last_id = tail.split('&').next().unwrap().to_string();
+                }
+                let body = body.replace("$client", &last_id);
                 if status == "DROP" {
                     continue;
                 }
