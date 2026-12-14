@@ -287,9 +287,16 @@ impl Api {
             "invalid min_notional: {min_notional}"
         );
         ensure!(market_min >= D::ZERO, "invalid market_min: {market_min}");
+        let base = x["baseAsset"].as_str().context("baseAsset")?;
+        ensure!(
+            !base.is_empty()
+                && base != "USDT"
+                && x["symbol"].as_str().and_then(|s| s.strip_suffix("USDT")) == Some(base),
+            "verify baseAsset and symbol in exchangeInfo"
+        );
         min_qty = min_qty.max(step);
         Ok(Rules {
-            base: x["baseAsset"].as_str().context("baseAsset")?.into(),
+            base: base.into(),
             tick,
             step,
             min_qty,
@@ -343,6 +350,9 @@ impl Api {
         Ok(f)
     }
     pub async fn wallet(&self, base: &str) -> Result<Wallet> {
+        Ok(self.portfolio(base).await?.0)
+    }
+    pub async fn portfolio(&self, base: &str) -> Result<(Wallet, HashSet<String>)> {
         let v = self
             .request(Method::GET, "/api/v3/account", vec![], true)
             .await?;
@@ -354,6 +364,7 @@ impl Api {
             free_base: D::ZERO,
         };
         let mut assets = HashSet::new();
+        let mut held = HashSet::new();
         for b in v["balances"].as_array().context("balances")? {
             let asset = b["asset"].as_str().context("missing balance asset")?;
             ensure!(
@@ -363,20 +374,14 @@ impl Api {
             let f = dec(&b["free"])?;
             let l = dec(&b["locked"])?;
             ensure!(f >= D::ZERO && l >= D::ZERO, "negative balance");
-            match b["asset"].as_str() {
-                Some("USDT") => {
-                    w.cash = f + l;
-                    w.free_cash = f;
-                }
-                Some(a) if a == base => {
-                    w.base = f + l;
+            if asset == "USDT" {
+                w.cash = f.checked_add(l).context("USDT balance overflow")?;
+                w.free_cash = f;
+            } else if f > D::ZERO || l > D::ZERO {
+                held.insert(asset.to_owned());
+                if asset == base {
+                    w.base = f.checked_add(l).context("base balance overflow")?;
                     w.free_base = f;
-                }
-                _ => {
-                    ensure!(
-                        f + l == D::ZERO,
-                        "dedicated account required: other asset present"
-                    );
                 }
             }
         }
@@ -384,7 +389,7 @@ impl Api {
             assets.contains("USDT") || w.base > D::ZERO,
             "no USDT or position in account response"
         );
-        Ok(w)
+        Ok((w, held))
     }
     pub async fn open(&self, s: &str) -> Result<Vec<Value>> {
         let p = if s.is_empty() {
@@ -822,6 +827,21 @@ pub(crate) mod mock_tests {
     }
     const PARTIAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_FILLED","executedQty":"0.04","cumulativeQuoteQty":"4"}"#;
     const FINAL: &str = r#"{"orderId":"42","origQty":"0.1","price":"100","symbol":"BTCUSDT","side":"BUY","clientOrderId":"abc","status":"PARTIALLY_CANCELED","executedQty":"0.05","cumulativeQuoteQty":"5"}"#;
+    #[tokio::test]
+    async fn portfolio_separates_usdt_and_held_assets() {
+        let body = r#"{"canTrade":true,"balances":[
+            {"asset":"USDT","free":"1000","locked":"0"},
+            {"asset":"BTC","free":"0","locked":"2"},
+            {"asset":"ETH","free":"0.00001","locked":"0"},
+            {"asset":"SOL","free":"0","locked":"0"}]}"#;
+        let (api, h) = mock(vec![("GET /api/v3/account?", "200 OK", body)]);
+        let (wallet, held) = api.portfolio("BTC").await.unwrap();
+        assert_eq!(wallet.free_cash, d("1000"));
+        assert_eq!(wallet.base, d("2"));
+        assert_eq!(wallet.free_base, D::ZERO);
+        assert_eq!(held, HashSet::from(["BTC".to_owned(), "ETH".to_owned()]));
+        h.join().unwrap();
+    }
     #[tokio::test]
     async fn duplicate_or_missing_balances_fail_closed() {
         for body in [

@@ -5,6 +5,62 @@ use rust_decimal::Decimal as D;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveDay {
+    date: chrono::NaiveDate,
+    realized: D,
+    halted: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SavedDay {
+    Current(LiveDay),
+    Legacy(Day),
+}
+
+fn load_day(store: &Store, today: chrono::NaiveDate) -> Result<LiveDay> {
+    match store.load::<SavedDay>("trial-day.json")? {
+        Some(SavedDay::Current(day)) => {
+            ensure!(day.date <= today, "UTC clock rollback");
+            if day.date == today {
+                return Ok(day);
+            }
+        }
+        Some(SavedDay::Legacy(day)) => {
+            ensure!(
+                day.date.parse::<chrono::NaiveDate>()? < today,
+                "legacy daily balance: wait until the next UTC day before trading"
+            );
+        }
+        None => {}
+    }
+    Ok(LiveDay {
+        date: today,
+        realized: D::ZERO,
+        halted: false,
+    })
+}
+
+fn verified_fill(before: Wallet, after: Wallet, order: &Order, fees: Fees, budget: D) -> bool {
+    if !order.terminal() || !settlement_matches(before, after, order, fees) {
+        return false;
+    }
+    match order.side {
+        Side::Buy => {
+            before.base.is_zero()
+                && after.base <= order.done
+                && before.cash - after.cash <= budget
+                && order.quote <= order.price * order.done
+        }
+        Side::Sell => {
+            before.base - after.base >= order.done
+                && (order.market || order.quote >= order.price * order.done)
+        }
+    }
+}
+
 struct Trial<'a> {
     api: &'a Api,
     store: &'a Store,
@@ -21,7 +77,11 @@ impl Trial<'_> {
     }
 
     async fn wallet(&self) -> Result<Wallet> {
-        let w = self.api.wallet(&self.rules.base).await?;
+        let (w, held) = self.api.portfolio(&self.rules.base).await?;
+        ensure!(
+            !held.contains("MX"),
+            "check MX commission settings and reconcile balances"
+        );
         ensure!(
             w.cash == w.free_cash && w.base == w.free_base,
             "locked cash or inventory"
@@ -86,8 +146,11 @@ impl Trial<'_> {
         );
         if order.side == Side::Buy {
             ensure!(
-                wallet.base.is_zero() && wallet.cash <= self.config.capital,
-                "dedicated wallet changed"
+                wallet.base.is_zero()
+                    && !order.market
+                    && order.qty * order.price * (D::ONE + self.fees.maker)
+                        <= self.config.capital.min(wallet.free_cash),
+                "check existing spot holdings and BUY budget before retrying"
             );
             ensure!(
                 self.entry_matches(order, generation, wallet),
@@ -209,7 +272,7 @@ impl Trial<'_> {
     async fn settlement(&self, before: Wallet, order: &Order) -> Result<Wallet> {
         for _ in 0..5 {
             if let Ok(after) = self.wallet().await {
-                if settlement_matches(before, after, order, self.fees)
+                if verified_fill(before, after, order, self.fees, self.config.capital)
                     && self.api.open("").await?.is_empty()
                 {
                     return Ok(after);
@@ -262,35 +325,20 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
     api.sync().await?;
     ensure!(
         api.open("").await?.is_empty(),
-        "dedicated account must have zero open orders"
+        "check Spot Orders and wait for all open orders to close before starting"
     );
-    // Match the dedicated-account policy before making market-specific requests.
-    let account = api.wallet("").await?;
+    let (account, held) = api.portfolio("").await?;
     ensure!(
-        account.cash > D::ZERO
-            && account.cash == account.free_cash
-            && account.cash <= config.capital,
-        "dedicated account needs unlocked USDT, with total balance <= budget"
+        !held.contains("MX"),
+        "MX fees cannot be verified in USDT, use a Spot account without MX"
     );
-    let date = chrono::Utc::now().date_naive().to_string();
-    let mut day = store.load::<Day>("trial-day.json")?.unwrap_or(Day {
-        date: date.clone(),
-        initial: account.cash,
-        halted: false,
-        symbol: "USDT".into(),
-    });
     ensure!(
-        day.initial > D::ZERO && day.symbol == "USDT",
-        "invalid live daily baseline"
+        account.cash == account.free_cash && account.free_cash >= config.capital,
+        "check locked USDT and choose a budget within the available USDT balance"
     );
-    ensure!(day.date <= date, "UTC clock rollback");
-    if day.date != date {
-        day.date = date;
-        day.initial = account.cash;
-        day.halted = false;
-    }
+    let mut day = load_day(&store, chrono::Utc::now().date_naive())?;
     ensure!(
-        !day.halted && !risk_halt(&config, account.cash - day.initial),
+        !day.halted && !risk_halt(&config, day.realized),
         "live daily limit reached"
     );
     let symbols = if let Some(s) = symbol {
@@ -302,18 +350,33 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()),
             "invalid USDT symbol"
         );
+        ensure!(
+            s != "MXUSDT" && !held.contains(s.strip_suffix("USDT").context("USDT pair required")?),
+            "{s} excluded due to existing holdings or MX fees, choose another pair"
+        );
         vec![s.to_owned()]
     } else {
         tracing::info!("scanning public MEXC Spot");
         let mut rows = api.candidates(&config).await?;
         // Rank the viable shortlist by turnover, then depth, then net edge.
         rows.sort_by_key(|r| std::cmp::Reverse((r.4, r.3, r.0)));
-        rows.into_iter().take(6).map(|row| row.1).collect()
+        rows.into_iter()
+            .map(|row| row.1)
+            .filter(|s| {
+                s.strip_suffix("USDT")
+                    .is_some_and(|base| base != "MX" && !held.contains(base))
+            })
+            .take(6)
+            .collect()
     };
     for s in symbols {
         config.symbol = s;
         let r = api.rules(&config.symbol).await?;
         let f = api.fees(&config.symbol).await?;
+        if day.realized - risk_reserve(&config, f) <= -config.daily_stop {
+            tracing::info!(symbol=%config.symbol, "insufficient daily risk allowance");
+            continue;
+        }
         let (rx, _) = feed::start(config.symbol.clone(), false, config.stale_ms);
         let mut trial = Trial {
             api: &api,
@@ -333,6 +396,11 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             continue;
         };
         let test_order = trial.order(Side::Buy, price, qty, false);
+        let before = trial.wallet().await?;
+        ensure!(
+            before.base.is_zero() && before.cash == account.cash,
+            "check Spot balances, account changed during scan"
+        );
         api.submit(&config.symbol, &test_order, true)
             .await
             .context("MEXC rejected order/test")?;
@@ -344,19 +412,14 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             _=shutdown.wait()=>return Ok(()),
             _=std::future::ready(())=>{}
         }
-        let before = account;
         // A test submission covers this exact price and quantity only.
         if !trial.entry_matches(&test_order, b.generation, before) {
             tracing::info!(symbol=%config.symbol,"tested entry changed, skipping");
             continue;
         }
         ensure!(
-            day.date == chrono::Utc::now().date_naive().to_string(),
+            day.date == chrono::Utc::now().date_naive(),
             "UTC rollover during scan"
-        );
-        ensure!(
-            before.cash - day.initial - risk_reserve(&config, f) > -config.daily_stop,
-            "insufficient daily risk allowance"
         );
         store.save("trial-day.json", &day)?;
         let mut buy = test_order;
@@ -372,7 +435,8 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
                 .fresh_book()
                 .await
                 .context("inventory open; wait for fresh exit book failed")?;
-            let daily_floor = (day.initial - config.daily_stop - bought.cash) / bought.base;
+            let daily_floor =
+                (before.cash - bought.cash - day.realized - config.daily_stop) / bought.base;
             let stop = (cost * (D::ONE - bps(config.position_stop_bps))).max(daily_floor);
             trial.position_stop = Some(stop);
             let position_stop = b.bid * (D::ONE - f.taker) <= stop;
@@ -429,10 +493,15 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             after.base.is_zero() && after.cash == inventory.cash && api.open("").await?.is_empty(),
             "live trial is not flat"
         );
-        day.halted = risk_halt(&config, after.cash - day.initial);
+        let closed = chrono::Utc::now().date_naive();
+        if day.date != closed {
+            day = load_day(&store, closed)?;
+        }
+        day.realized += after.cash - before.cash;
+        day.halted = risk_halt(&config, day.realized);
         store.save("trial-day.json", &day)?;
         store.clear("unclean.json")?;
-        tracing::info!(symbol=%config.symbol,buy_qty=%buy.done,cash=%after.cash,pnl=%(after.cash-before.cash),"live trial flat");
+        tracing::info!(symbol=%config.symbol,buy_qty=%buy.done,daily_pnl=%day.realized,pnl=%(after.cash-before.cash),"live trial flat");
         return Ok(());
     }
     bail!("NO TRADE: no eligible MEXC Spot market for budget and current fees")
@@ -479,6 +548,40 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
 mod tests {
     use super::*;
     #[test]
+    fn daily_loss_survives_restart_until_utc_rollover() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("live-day-{}-{}", std::process::id(), now_ms()));
+        let store = Store::open_dir(path.clone(), true)?;
+        let today = chrono::Utc::now().date_naive();
+        store.save(
+            "trial-day.json",
+            &Day {
+                date: today.to_string(),
+                initial: d("10"),
+                halted: true,
+                symbol: "USDT".into(),
+            },
+        )?;
+        assert!(load_day(&store, today).is_err());
+        let next = today.succ_opt().unwrap();
+        let mut day = load_day(&store, next)?;
+        day.realized = d("-2.5");
+        day.halted = true;
+        store.save("trial-day.json", &day)?;
+        drop(store);
+        let reopened = Store::open_dir(path.clone(), true)?;
+        assert!(load_day(&reopened, today).is_err());
+        let restored = load_day(&reopened, next)?;
+        assert!(restored.halted);
+        assert_eq!(restored.realized, day.realized);
+        let reset = load_day(&reopened, next.succ_opt().unwrap())?;
+        assert!(!reset.halted && reset.realized.is_zero());
+        drop(reopened);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn exclusive_lock_and_restart_marker() {
         let path =
             std::env::temp_dir().join(format!("live-lock-{}-{}", std::process::id(), now_ms()));
@@ -497,9 +600,8 @@ mod tests {
 mod execution_tests {
     use super::*;
     use crate::api::mock_tests::mock;
-    const FLAT: &str =
-        r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"10","locked":"0"}]}"#;
-    const LONG: &str = r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"0","locked":"0"},{"asset":"BTC","free":"0.1","locked":"0"}]}"#;
+    const FLAT: &str = r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"1000","locked":"0"},{"asset":"ETH","free":"2","locked":"0"}]}"#;
+    const LONG: &str = r#"{"canTrade":true,"balances":[{"asset":"USDT","free":"990","locked":"0"},{"asset":"ETH","free":"2","locked":"0"},{"asset":"BTC","free":"0.1","locked":"0"}]}"#;
     const BUY: &str = r#"{"symbol":"BTCUSDT","orderId":"42","clientOrderId":"buy","side":"BUY","origQty":"0.1","price":"100","executedQty":"0.1","cumulativeQuoteQty":"10","status":"FILLED"}"#;
     const SELL: &str = r#"{"symbol":"BTCUSDT","orderId":"43","clientOrderId":"sell","side":"SELL","origQty":"0.1","type":"MARKET","executedQty":"0.1","cumulativeQuoteQty":"10","status":"FILLED"}"#;
     const OPEN: (&str, &str, &str) = ("GET /api/v3/openOrders?", "200 OK", "[]");
@@ -567,8 +669,8 @@ mod execution_tests {
         let mut stop = Shutdown::listen()?;
         let mut drain = false;
         let w = Wallet {
-            cash: d("10"),
-            free_cash: d("10"),
+            cash: d("1000"),
+            free_cash: d("1000"),
             base: D::ZERO,
             free_base: D::ZERO,
         };
@@ -586,6 +688,15 @@ mod execution_tests {
         t.execute(&mut buy, 1, &mut stop, &mut drain, w).await?;
         let inventory = t.settlement(w, &buy).await?;
         assert_eq!(inventory.base, buy.done);
+        assert_eq!(w.cash - inventory.cash, c.capital);
+        let mut extra = inventory;
+        extra.base += d("0.000001");
+        extra.free_base = extra.base;
+        assert!(!verified_fill(w, extra, &buy, t.fees, c.capital));
+        let mut overspent = inventory;
+        overspent.cash -= d("0.000001");
+        overspent.free_cash = overspent.cash;
+        assert!(!verified_fill(w, overspent, &buy, t.fees, c.capital));
         let mut exit = t.order(Side::Sell, b.bid, inventory.base, true);
         exit.id = "sell".into();
         tx.send_replace(Some(Book {
@@ -603,6 +714,30 @@ mod execution_tests {
             .await?;
         let after = t.settlement(inventory, &exit).await?;
         assert!(after.base.is_zero());
+        let mut partial = exit.clone();
+        partial.done = d("0.05");
+        partial.quote = d("5");
+        partial.status = "CANCELED".into();
+        let mut remainder = Wallet {
+            cash: d("995"),
+            free_cash: d("995"),
+            base: d("0.05"),
+            free_base: d("0.05"),
+        };
+        assert!(verified_fill(
+            inventory, remainder, &partial, t.fees, c.capital
+        ));
+        partial.market = false;
+        partial.price = d("110");
+        assert!(!verified_fill(
+            inventory, remainder, &partial, t.fees, c.capital
+        ));
+        partial.price = d("100");
+        remainder.base += d("0.000001");
+        remainder.free_base = remainder.base;
+        assert!(!verified_fill(
+            inventory, remainder, &partial, t.fees, c.capital
+        ));
         assert_eq!(after.cash, w.cash);
         assert!(store.path("unclean.json").try_exists()?);
         server.join().unwrap();
