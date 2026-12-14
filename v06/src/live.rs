@@ -306,7 +306,86 @@ impl Trial<'_> {
     }
 }
 
-pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Result<()> {
+struct Plan<'a> {
+    symbol: Option<&'a str>,
+    cycles: u32,
+    attempts: u32,
+}
+
+impl<'a> Plan<'a> {
+    fn parse(mut args: &'a [String], check: bool) -> Result<Self> {
+        let symbol =
+            if let Some((first, rest)) = args.split_first().filter(|(s, _)| !s.starts_with('-')) {
+                args = rest;
+                Some(first.as_str())
+            } else {
+                None
+            };
+        ensure!(
+            !check || args.is_empty(),
+            "live-check accepts only a budget and optional symbol"
+        );
+        let mut cycles = None;
+        let mut attempts = None;
+        while let [flag, value, rest @ ..] = args {
+            let slot = match flag.as_str() {
+                "--cycles" => &mut cycles,
+                "--attempts" => &mut attempts,
+                _ => bail!("use --cycles N --attempts M"),
+            };
+            ensure!(slot.is_none(), "duplicate {flag}");
+            *slot = Some(
+                value
+                    .parse::<u32>()
+                    .with_context(|| format!("use an integer for {flag}"))?,
+            );
+            args = rest;
+        }
+        ensure!(args.is_empty(), "use --cycles N --attempts M");
+        let cycles = cycles.unwrap_or(1);
+        let attempts = attempts.unwrap_or(cycles);
+        ensure!(
+            cycles > 0 && cycles <= attempts && attempts <= 100,
+            "require 1 <= cycles <= attempts <= 100"
+        );
+        Ok(Self {
+            symbol,
+            cycles,
+            attempts,
+        })
+    }
+}
+
+enum Outcome {
+    Checked,
+    Stop,
+    NoEntry,
+    Flat { filled: bool, stop: bool },
+}
+
+#[derive(Default)]
+struct Progress {
+    attempts: u32,
+    cycles: u32,
+}
+
+impl Progress {
+    fn record(&mut self, plan: &Plan<'_>, outcome: Outcome) -> bool {
+        self.attempts += 1;
+        if matches!(outcome, Outcome::Flat { filled: true, .. }) {
+            self.cycles += 1;
+        }
+        self.cycles < plan.cycles
+            && self.attempts < plan.attempts
+            && matches!(
+                outcome,
+                Outcome::NoEntry | Outcome::Flat { stop: false, .. }
+            )
+    }
+}
+
+pub async fn run(config: Config, check: bool, args: &[String]) -> Result<()> {
+    let plan = Plan::parse(args, check)?;
     ensure!(
         check || cfg!(feature = "live-trading"),
         "build with MEXC_BUILD_LIVE=1 for real orders"
@@ -316,12 +395,72 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         "live requires MEXC_LIVE_ACK=I_ACCEPT_REAL_LOSS"
     );
     let store = Store::open(true)?;
-    ensure!(
-        !store.path("unclean.json").try_exists()?,
-        "unresolved live trial in state/live/unclean.json"
-    );
     let mut shutdown = Shutdown::listen()?;
     let mut api = Api::new(true)?;
+    let mut progress = Progress::default();
+    let mut current = config;
+    let mut previous = None;
+    loop {
+        ensure!(
+            !store.path("unclean.json").try_exists()?,
+            "inspect state/live/unclean.json before restarting"
+        );
+        if !check {
+            tracing::info!(
+                attempt = progress.attempts + 1,
+                max_attempts = plan.attempts,
+                cycles = progress.cycles,
+                target = plan.cycles,
+                max_usdt = %current.capital,
+                "live attempt"
+            );
+        }
+        let outcome = attempt(
+            &mut api,
+            &mut current,
+            check,
+            plan.symbol,
+            previous.as_deref(),
+            &store,
+            &mut shutdown,
+        )
+        .await?;
+        if check {
+            ensure!(!matches!(outcome, Outcome::Stop), "live-check interrupted");
+            ensure!(
+                !matches!(outcome, Outcome::NoEntry),
+                "NO TRADE: no eligible MEXC Spot market for budget and current fees"
+            );
+            return Ok(());
+        }
+        previous =
+            matches!(outcome, Outcome::Flat { filled: false, .. }).then(|| current.symbol.clone());
+        if !progress.record(&plan, outcome) {
+            break;
+        }
+        tokio::select! { biased;
+            _ = shutdown.wait() => break,
+            _ = tokio::time::sleep(Duration::from_millis(current.cooldown_ms.max(5000))) => {}
+        }
+    }
+    tracing::info!(
+        cycles = progress.cycles,
+        target = plan.cycles,
+        attempts = progress.attempts,
+        "live session finished"
+    );
+    Ok(())
+}
+
+async fn attempt(
+    api: &mut Api,
+    config: &mut Config,
+    check: bool,
+    symbol: Option<&str>,
+    previous: Option<&str>,
+    store: &Store,
+    shutdown: &mut Shutdown,
+) -> Result<Outcome> {
     api.sync().await?;
     ensure!(
         api.open("").await?.is_empty(),
@@ -336,9 +475,9 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         account.cash == account.free_cash && account.free_cash >= config.capital,
         "check locked USDT and choose a budget within the available USDT balance"
     );
-    let mut day = load_day(&store, chrono::Utc::now().date_naive())?;
+    let mut day = load_day(store, chrono::Utc::now().date_naive())?;
     ensure!(
-        !day.halted && !risk_halt(&config, day.realized),
+        !day.halted && !risk_halt(config, day.realized),
         "live daily limit reached"
     );
     let symbols = if let Some(s) = symbol {
@@ -357,9 +496,12 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         vec![s.to_owned()]
     } else {
         tracing::info!("scanning public MEXC Spot");
-        let mut rows = api.candidates(&config).await?;
+        let mut rows = api.candidates(config).await?;
         // Rank the viable shortlist by turnover, then depth, then net edge.
         rows.sort_by_key(|r| std::cmp::Reverse((r.4, r.3, r.0)));
+        if let Some(previous) = previous {
+            rows.sort_by_key(|row| row.1 == previous);
+        }
         rows.into_iter()
             .map(|row| row.1)
             .filter(|s| {
@@ -373,22 +515,22 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         config.symbol = s;
         let r = api.rules(&config.symbol).await?;
         let f = api.fees(&config.symbol).await?;
-        if day.realized - risk_reserve(&config, f) <= -config.daily_stop {
+        if day.realized - risk_reserve(config, f) <= -config.daily_stop {
             tracing::info!(symbol=%config.symbol, "insufficient daily risk allowance");
             continue;
         }
         let (rx, _) = feed::start(config.symbol.clone(), false, config.stale_ms);
         let mut trial = Trial {
-            api: &api,
-            store: &store,
-            config: &config,
+            api,
+            store,
+            config,
             rules: &r,
             fees: f,
             books: &rx,
             position_stop: None,
         };
         let candidate = tokio::select! {biased;
-            _=shutdown.wait()=>return Ok(()),
+            _=shutdown.wait()=>return Ok(Outcome::Stop),
             r=find_entry(&trial,account)=>r,
         };
         let Some((b, price, qty)) = candidate? else {
@@ -406,10 +548,10 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             .context("MEXC rejected order/test")?;
         tracing::info!(symbol=%config.symbol,%price,%qty,maker_fee=%f.maker,taker_fee=%f.taker,max_usdt=%config.capital,"order/test accepted");
         if check {
-            return Ok(());
+            return Ok(Outcome::Checked);
         }
         tokio::select! { biased;
-            _=shutdown.wait()=>return Ok(()),
+            _=shutdown.wait()=>return Ok(Outcome::Stop),
             _=std::future::ready(())=>{}
         }
         // A test submission covers this exact price and quantity only.
@@ -425,7 +567,7 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         let mut buy = test_order;
         let mut draining = false;
         trial
-            .execute(&mut buy, b.generation, &mut shutdown, &mut draining, before)
+            .execute(&mut buy, b.generation, shutdown, &mut draining, before)
             .await?;
         let bought = trial.settlement(before, &buy).await?;
         let mut inventory = bought;
@@ -449,17 +591,11 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
             }
             if !draining && !position_stop {
                 let qty = floor(bought.free_base, r.step);
-                let px = exit_price(&config, &r, f, &b, cost);
+                let px = exit_price(config, &r, f, &b, cost);
                 if r.tradable(qty, px, false) {
                     let mut sell = trial.order(Side::Sell, px, qty, false);
                     trial
-                        .execute(
-                            &mut sell,
-                            b.generation,
-                            &mut shutdown,
-                            &mut draining,
-                            bought,
-                        )
+                        .execute(&mut sell, b.generation, shutdown, &mut draining, bought)
                         .await?;
                     inventory = trial.settlement(bought, &sell).await?;
                 }
@@ -470,13 +606,7 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
                     let b = trial.liquid_bid(qty).await?;
                     let mut exit = trial.order(Side::Sell, b.bid, qty, true);
                     trial
-                        .execute(
-                            &mut exit,
-                            b.generation,
-                            &mut shutdown,
-                            &mut draining,
-                            inventory,
-                        )
+                        .execute(&mut exit, b.generation, shutdown, &mut draining, inventory)
                         .await?;
                     inventory = trial.settlement(inventory, &exit).await?;
                 }
@@ -495,16 +625,19 @@ pub async fn run(mut config: Config, check: bool, symbol: Option<&str>) -> Resul
         );
         let closed = chrono::Utc::now().date_naive();
         if day.date != closed {
-            day = load_day(&store, closed)?;
+            day = load_day(store, closed)?;
         }
         day.realized += after.cash - before.cash;
-        day.halted = risk_halt(&config, day.realized);
+        day.halted = risk_halt(config, day.realized);
         store.save("trial-day.json", &day)?;
         store.clear("unclean.json")?;
         tracing::info!(symbol=%config.symbol,buy_qty=%buy.done,daily_pnl=%day.realized,pnl=%(after.cash-before.cash),"live trial flat");
-        return Ok(());
+        let filled = buy.done > D::ZERO;
+        let stop = draining || day.halted || buy.status == "REJECTED";
+        return Ok(Outcome::Flat { filled, stop });
     }
-    bail!("NO TRADE: no eligible MEXC Spot market for budget and current fees")
+    tracing::info!("NO TRADE: no eligible MEXC Spot market for budget and current fees");
+    Ok(Outcome::NoEntry)
 }
 
 async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, D, D)>> {
@@ -547,6 +680,63 @@ async fn find_entry(trial: &Trial<'_>, account: Wallet) -> Result<Option<(Book, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_closed_fills_count_and_interrupts_stop_retries() {
+        let args = ["--cycles", "1", "--attempts", "3"].map(String::from);
+        let plan = Plan::parse(&args, false).unwrap();
+        assert!(Plan::parse(&args, true).is_err());
+        let mut p = Progress::default();
+        assert!(p.record(&plan, Outcome::NoEntry));
+        assert!(p.record(
+            &plan,
+            Outcome::Flat {
+                filled: false,
+                stop: false
+            }
+        ));
+        assert!(!p.record(
+            &plan,
+            Outcome::Flat {
+                filled: true,
+                stop: false
+            }
+        ));
+        assert_eq!((p.cycles, p.attempts), (1, 3));
+        let pair = ["--cycles".into(), "2".into()];
+        let two = Plan::parse(&pair, false).unwrap();
+        let mut multiple = Progress::default();
+        for expected in [true, false] {
+            assert_eq!(
+                multiple.record(
+                    &two,
+                    Outcome::Flat {
+                        filled: true,
+                        stop: false
+                    }
+                ),
+                expected
+            );
+        }
+        assert!(!Progress::default().record(
+            &plan,
+            Outcome::Flat {
+                filled: true,
+                stop: false
+            }
+        ));
+        assert!(!Progress::default().record(
+            &plan,
+            Outcome::Flat {
+                filled: false,
+                stop: true
+            }
+        ));
+        assert!(!Progress::default().record(&Plan::parse(&[], false).unwrap(), Outcome::NoEntry));
+        for n in ["0", "101", "-1"] {
+            assert!(Plan::parse(&["--attempts".into(), n.into()], false).is_err());
+        }
+    }
+
     #[test]
     fn daily_loss_survives_restart_until_utc_rollover() -> Result<()> {
         let path =

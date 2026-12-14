@@ -1033,13 +1033,9 @@ async fn main() -> Result<()> {
     }
     let path = args.get(2).map(String::as_str).unwrap_or("config.json");
     if matches!(mode, "live" | "live-check") {
-        ensure!(
-            args.len() <= 5,
-            "usage: mexc-spread [live|live-check] [config.json] [budget USDT] [symbol]"
-        );
         let budget = args.get(3).map_or("10", String::as_str);
         let c = Config::load_live(path, budget)?;
-        return live::run(c, mode == "live-check", args.get(4).map(String::as_str)).await;
+        return live::run(c, mode == "live-check", args.get(4..).unwrap_or_default()).await;
     }
     let c = if mode == "replay" {
         Config::load_replay(path)?
