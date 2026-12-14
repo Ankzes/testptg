@@ -2,6 +2,7 @@
 __pycache__/
 *.log
 .env*
+!/.env.example
 /state/
 /adaptive-runs/
 /paper-runs/

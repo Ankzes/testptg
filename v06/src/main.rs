@@ -1,4 +1,5 @@
 mod api;
+mod credentials;
 mod feed;
 mod l2;
 mod live;
@@ -1013,14 +1014,17 @@ async fn main() -> Result<()> {
             return feed::probe(args[2].clone(), args[3].parse::<u64>()?).await;
         }
     }
-    tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("paper");
+    let filter = if matches!(mode, "live" | "live-check") {
+        tracing_subscriber::EnvFilter::new("off,mexc_spread=info")
+    } else {
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+    };
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .init();
     if !matches!(
         mode,
         "paper" | "live" | "live-check" | "scan" | "latency" | "watch-scan" | "record" | "replay"

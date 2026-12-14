@@ -47,20 +47,11 @@ pub struct Api {
 impl Api {
     pub fn new(auth: bool) -> Result<Self> {
         let (key, secret) = if auth {
-            (
-                Some(std::env::var("MEXC_API_KEY").context("MEXC_API_KEY missing")?),
-                Some(std::env::var("MEXC_API_SECRET").context("MEXC_API_SECRET missing")?),
-            )
+            let (key, secret) = crate::credentials::load()?;
+            (Some(key), Some(secret))
         } else {
             (None, None)
         };
-        if auth {
-            ensure!(
-                !key.as_ref().unwrap().trim().is_empty()
-                    && !secret.as_ref().unwrap().trim().is_empty(),
-                "empty API credentials"
-            );
-        }
         Ok(Self {
             http: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
@@ -109,10 +100,11 @@ impl Api {
             .http
             .request(method, format!("{}{path}?{q}", self.base_url));
         if signed {
-            req = req.header(
-                "X-MEXC-APIKEY",
-                self.key.as_ref().context("missing key")?.as_str(),
-            );
+            let mut key = reqwest::header::HeaderValue::from_str(
+                self.key.as_deref().context("missing key")?,
+            )?;
+            key.set_sensitive(true);
+            req = req.header("X-MEXC-APIKEY", key);
         }
         // Strip URL (which includes a signature) from any network error.
         let mut res = req
@@ -149,7 +141,9 @@ impl Api {
         if !status.is_success() {
             bail!(
                 "{path}: HTTP {status}, exchange code {}",
-                v.get("code").unwrap_or(&Value::Null)
+                v.get("code")
+                    .and_then(Value::as_i64)
+                    .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
             );
         }
         if let Some(code) = v.get("code") {
@@ -158,7 +152,8 @@ impl Api {
                     || code == &serde_json::json!(200)
                     || code == "0"
                     || code == "200",
-                "{path}: exchange code {code}"
+                "{path}: exchange code {:?}",
+                code.as_i64()
             );
         }
         Ok(v)
