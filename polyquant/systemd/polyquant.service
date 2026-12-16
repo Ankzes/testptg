@@ -1,0 +1,29 @@
+[Unit]
+Description=Polyquant public Polymarket paper engine
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=polyquant
+WorkingDirectory=/var/lib/polyquant
+ExecStart=/opt/polyquant/polyquant paper --strategy a --config /etc/polyquant/config.toml --db /var/lib/polyquant/paper.sqlite
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

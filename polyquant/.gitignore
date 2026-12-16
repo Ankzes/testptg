@@ -1,0 +1,12 @@
+/target/
+*.sqlite*
+*.db*
+.env
+.env.*
+!.env.example
+*.log
+STOP
+*.pem
+*.key
+*wallet*.json
+/runs/
