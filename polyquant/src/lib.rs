@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 pub mod execution;
 pub mod merge;
 pub mod metrics;
+pub mod oracle;
 pub mod orderbook;
 pub mod paper;
 pub mod recorder;
 pub mod research;
 pub mod risk;
+pub mod rotation;
+pub mod rules;
 pub mod scanner;
 pub mod stats;
 pub mod strategy;
@@ -37,12 +40,24 @@ pub struct Config {
     pub max_age_ms: i64,
     pub unhedged_ms: i64,
     pub quote_ms: i64,
+    pub scan_pages: usize,
+    pub assets: Vec<String>,
+    pub rotate_mib: u64,
     pub max_markets: usize,
     pub refresh_secs: u64,
     pub kill_file: String,
 }
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=65536).contains(&self.rotate_mib)
+                && self.scan_pages <= 30
+                && (self.scan_pages > 0 || !self.assets.is_empty())
+                && self.assets.len() <= 16
+                && self.assets.iter().all(|s| (1..=16).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        );
         ensure!(matches!(
             self.protocol.as_str(),
             "ctf" | "position" | "first"
@@ -109,6 +124,7 @@ pub struct Market {
 impl Market {
     pub fn validate(&self) -> Result<()> {
         use polymarket_client_sdk_v2::types::U256;
+        ensure!((1..=4102444800000).contains(&self.end), "invalid expiry");
         let hex = self
             .id
             .strip_prefix("0x")

@@ -42,9 +42,13 @@ impl Risk {
         self.peak = self.peak.max(self.equity);
         self.dd = self.dd.max(self.peak - self.equity);
     }
+    pub fn loss_room(&self, c: &Config) -> D {
+        (self.equity - self.baseline + c.daily_loss)
+            .min(c.drawdown + self.equity - self.peak)
+            .max(D::ZERO)
+    }
     pub fn budget(&self, c: &Config) -> D {
-        let left =
-            (self.equity - self.baseline + c.daily_loss).min(c.drawdown + self.equity - self.peak);
+        let left = self.loss_room(c);
         self.cash.min(c.exposure).min(left * D::TWO).max(D::ZERO)
     }
     pub fn validate(&self, c: &Config, p: &Pair, x: &Plan, ms: i64) -> Result<()> {
@@ -58,8 +62,22 @@ impl Risk {
             x.net >= c.min_profit && compliant(c, p, x) && x.size.iter().any(|q| *q > D::ZERO),
             "economics"
         );
-        ensure!(x.kind == Mode::C || x.size[0] == x.size[1], "unequal legs");
+        ensure!(x.kind != Mode::A, "diagnostic only");
+        ensure!(
+            if x.kind == Mode::C {
+                crate::rules::verified(&p.m) && x.size[0].is_zero() != x.size[1].is_zero()
+            } else {
+                x.size[0] == x.size[1]
+            },
+            "invalid legs"
+        );
         let lock = x.lock(p, c);
+        if x.kind == Mode::B {
+            ensure!(
+                x.size[0] - lock - c.slippage * x.size[0] >= c.min_profit,
+                "recalculated edge"
+            );
+        }
         let risk = x.costs(p).into_iter().max().unwrap() + c.merge_cost + c.overhead;
         ensure!(
             lock <= self.budget(c)

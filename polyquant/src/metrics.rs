@@ -5,6 +5,20 @@ use std::collections::BTreeMap;
 pub struct Metrics {
     pub rtt_count: u64,
     pub rtt_max_ms: i64,
+    pub subscriptions: u64,
+    pub covered: u64,
+    pub unsupported: u64,
+    pub censored: u64,
+    pub recovered: u64,
+    pub settled: u64,
+    pub dust: u64,
+    pub no_exit: u64,
+    pub cancels: u64,
+    pub adverse_cancels: u64,
+    pub maker_volume: D,
+    pub evicted_marks: u64,
+    pub omitted_cycles: u64,
+    pub rebates: D,
     pub packets: u64,
     pub synced: u64,
     pub nominal: u64,
@@ -46,6 +60,10 @@ impl Metrics {
     pub fn reject(&mut self, reason: &str) {
         *self.reject.entry(reason.into()).or_default() += 1
     }
+    pub fn prune(&mut self, ms: i64) {
+        self.marks
+            .retain(|m| m.due.iter().any(|&t| t > 0 && t >= ms - 100))
+    }
     pub fn timing(&mut self, d: i64) {
         *self.lat.entry(d.clamp(-1, 60000)).or_default() += 1
     }
@@ -64,6 +82,10 @@ impl Metrics {
     }
     pub fn entry(&mut self, p: &Pair, i: usize, price: D, ms: i64) {
         self.fills += 1;
+        if self.marks.len() >= 8192 {
+            self.evicted_marks += 1;
+            return;
+        }
         self.marks.push(Mark {
             id: p.m.id.clone(),
             side: i,

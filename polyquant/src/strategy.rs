@@ -91,14 +91,54 @@ pub fn taker(p: &Pair, c: &Config, budget: D) -> Option<Plan> {
     best
 }
 pub fn maker(p: &Pair, c: &Config, kind: Mode, signal: Option<&Signal>, now: i64) -> Option<Plan> {
+    maker_budget(
+        p,
+        c,
+        kind,
+        signal,
+        now,
+        c.exposure.min(c.capital),
+        c.single_leg,
+    )
+}
+pub fn maker_budget(
+    p: &Pair,
+    c: &Config,
+    kind: Mode,
+    signal: Option<&Signal>,
+    now: i64,
+    budget: D,
+    loss: D,
+) -> Option<Plan> {
     let price = [p.b[0].bid()?, p.b[1].bid()?];
     let q = (p.m.min * D::ONE_HUNDRED).ceil() / D::ONE_HUNDRED;
+    let fixed = c.merge_cost + c.overhead;
+    let q = if kind == Mode::B {
+        let depth = [0, 1].map(|i| {
+            let remaining =
+                p.b[i].bids[&price[i]] - p.spent.get(&(i, price[i])).copied().unwrap_or_default();
+            remaining.max(D::ZERO) * c.liquidity
+        });
+        let cap = lots(
+            ((loss.min(c.single_leg) - fixed) / price[0].max(price[1]))
+                .min((budget - fixed) / (price[0] + price[1]))
+                .min(depth[0])
+                .min(depth[1]),
+        );
+        if cap < q {
+            return None;
+        }
+        cap
+    } else {
+        q
+    };
     let mut size = [q; 2];
     let net = if kind == Mode::B {
         q * (D::ONE - price[0] - price[1] - c.slippage) - c.merge_cost - c.overhead
     } else {
         let s = signal?;
         if s.end != p.m.end
+            || crate::rules::contract(&p.m)?.0 != s.stream
             || !p.m.up_down
             || s.market != p.m.id
             || !(1..=1000).contains(&(now - s.ms))

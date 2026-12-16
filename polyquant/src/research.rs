@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Debug, Clone)]
 pub struct Signal {
+    pub stream: String,
     pub ms: i64,
     pub market: String,
     pub p: f64,
@@ -310,6 +311,7 @@ fn read(reader: impl BufRead, score: bool) -> Result<Set> {
                     continue;
                 };
                 set.signals.push(Signal {
+                    stream: stream.clone(),
                     market: market.clone(),
                     ms,
                     p,

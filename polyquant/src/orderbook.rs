@@ -32,12 +32,33 @@ impl Book {
         }
     }
 }
+type Floors = HashMap<(usize, D), [Option<(D, u64)>; 2]>;
+
+fn observe(floors: &mut Floors, key: (usize, D), i: usize, n: u64, from: D, to: D) {
+    if from != to {
+        let side = &mut floors.entry(key).or_default()[i];
+        let candidate = (from.min(to), n);
+        *side = Some(side.map_or(candidate, |x| x.min(candidate)));
+    }
+}
+
+fn displayed(book: &Book, i: usize, (asset, p): (usize, D)) -> D {
+    if i == asset {
+        book.bids.get(&p)
+    } else {
+        book.asks.get(&(D::ONE - p))
+    }
+    .copied()
+    .unwrap_or_default()
+}
+
 #[derive(Debug)]
 pub struct Pair {
     pub m: Market,
     pub b: [Book; 2],
     // Canonical key is the bid that funds the liquidity, including the opposite ask.
     pub spent: HashMap<(usize, D), D>,
+    floors: Floors,
     pub dirty: bool,
     pub duplicates: u64,
 }
@@ -126,12 +147,38 @@ impl Pair {
             m,
             b: Default::default(),
             spent: Default::default(),
+            floors: Default::default(),
             dirty: false,
             duplicates: 0,
         }
     }
     pub fn liquidity_key(i: usize, buy: bool, p: D) -> (usize, D) {
         if buy { (1 - i, D::ONE - p) } else { (i, p) }
+    }
+    fn confirm_depth(&mut self) {
+        if self.floors.is_empty() || self.b[0].cursor != self.b[1].cursor {
+            return;
+        }
+        if self
+            .b
+            .iter()
+            .any(|b| b.bid().zip(b.ask()).is_some_and(|(bid, ask)| bid >= ask))
+        {
+            self.floors.clear();
+            return;
+        }
+        for (key, [left, right]) in self.floors.drain() {
+            if let Some((floor, _)) = left
+                && left == right
+                && displayed(&self.b[0], 0, key) == displayed(&self.b[1], 1, key)
+            {
+                if floor.is_zero() {
+                    self.spent.remove(&key);
+                } else if let Some(used) = self.spent.get_mut(&key) {
+                    *used = (*used).min(floor);
+                }
+            }
+        }
     }
     pub fn fresh(&self, now: i64, age: i64) -> bool {
         self.b
@@ -211,7 +258,26 @@ impl Pair {
                         return Ok(None);
                     }
                 }
+                if !self.spent.is_empty() && old.cursor != next.cursor {
+                    if let (Some((_, prev)), Some((_, n))) = (&old.cursor, &next.cursor)
+                        && prev.checked_add(1) == Some(*n)
+                    {
+                        for &key in self.spent.keys() {
+                            observe(
+                                &mut self.floors,
+                                key,
+                                i,
+                                *n,
+                                displayed(old, i, key),
+                                displayed(&next, i, key),
+                            );
+                        }
+                    } else {
+                        self.floors.clear();
+                    }
+                }
                 self.b[i] = next;
+                self.confirm_depth();
                 self.dirty = true;
             }
             "price_change" => {
@@ -235,9 +301,16 @@ impl Pair {
                         _ => bail!("bad side"),
                     };
                     check(&self.m, c.price, c.size)?;
+                    if !self.spent.is_empty() && b.cursor.is_some() {
+                        let key = Self::liquidity_key(i, !buy, c.price);
+                        if self.spent.contains_key(&key) {
+                            observe(&mut self.floors, key, i, n, displayed(b, i, key), c.size);
+                        }
+                    }
                     b.set(buy, c.price, c.size);
                     b.cursor = Some((e, n));
                     b.ms = ms;
+                    self.confirm_depth();
                     self.dirty = true;
                 }
             }

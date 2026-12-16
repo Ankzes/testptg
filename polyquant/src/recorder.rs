@@ -18,7 +18,7 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
-const VERSION: &str = "nex-epoch-1";
+const VERSION: &str = "nex-epoch-2";
 const WS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 pub fn create(path: &Path, tag: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
@@ -50,21 +50,40 @@ pub fn append(db: &Connection, batch: &[Tick]) -> Result<()> {
     Ok(())
 }
 pub fn read(db: &Connection, e: &mut Engine) -> Result<usize> {
+    for_each(db, |tick| e.apply(tick))
+}
+pub fn for_each(db: &Connection, mut f: impl FnMut(&Tick) -> Result<()>) -> Result<usize> {
+    let tx = db.unchecked_transaction()?;
+    let result = visit(&tx, &mut f)?;
+    tx.commit()?;
+    Ok(result)
+}
+fn visit(db: &Connection, f: &mut impl FnMut(&Tick) -> Result<()>) -> Result<usize> {
     let version: String =
         db.query_row("SELECT format FROM metadata WHERE id=1", [], |r| r.get(0))?;
-    ensure!(version == VERSION, "incompatible recording");
+    ensure!(
+        version == VERSION || version == "nex-epoch-1",
+        "incompatible recording"
+    );
     let mut query = db.prepare("SELECT id,n,batch FROM tape ORDER BY id")?;
     let mut rows = query.query([])?;
-    let mut n = 0;
+    let mut decode = |blob: &[u8], count: i64| -> Result<()> {
+        let raw = zstd::bulk::decompress(blob, 64 * 1024 * 1024)?;
+        let batch: Vec<Tick> = serde_json::from_slice(&raw)?;
+        ensure!(
+            count == i64::try_from(batch.len())? && count > 0,
+            "invalid batch"
+        );
+        for t in batch {
+            f(&t)?
+        }
+        Ok(())
+    };
+    let mut n = crate::rotation::archives(db, &mut decode)?;
     while let Some(row) = rows.next()? {
         n += 1;
         ensure!(row.get::<_, i64>(0)? == n as i64, "missing batch");
-        let raw = zstd::bulk::decompress(row.get_ref(2)?.as_blob()?, 64 * 1024 * 1024)?;
-        let batch: Vec<Tick> = serde_json::from_slice(&raw)?;
-        ensure!(row.get::<_, i64>(1)? == batch.len() as i64);
-        for t in batch {
-            e.apply(&t)?
-        }
+        decode(row.get_ref(2)?.as_blob()?, row.get(1)?)?;
     }
     Ok(n)
 }
@@ -135,16 +154,50 @@ pub fn import(path: &Path, source: &Path, c: Config) -> Result<Value> {
 }
 type Tx = mpsc::Sender<Tick>;
 fn emit(e: &mut Engine, tx: &Tx, event: Event) -> Result<()> {
+    let permit = tx
+        .try_reserve()
+        .map_err(|_| anyhow::anyhow!("recorder overloaded or closed"))?;
     let t = Tick { ms: now(), event };
-    e.apply(&t)?;
-    tx.try_send(t)
-        .map_err(|_| anyhow::anyhow!("recorder overloaded or closed"))
+    if let Err(err) = e.apply(&t) {
+        if let Event::Data(mut raw) = t.event {
+            raw.truncate(raw.floor_char_boundary(65536));
+            permit.send(Tick {
+                ms: t.ms,
+                event: Event::Unsupported(raw),
+            });
+            e.metrics.unsupported += 1;
+        }
+        return Err(err);
+    }
+    permit.send(t);
+    Ok(())
 }
-async fn session(scanner: &Scanner, e: &mut Engine, tx: &Tx) -> Result<()> {
-    let markets = scanner.discover(e.c.max_markets).await?;
-    stream(WS, markets, e, tx).await
+pub async fn smoke(c: Config, seconds: u64) -> Result<Value> {
+    let mut engine = Engine::new(c, Mode::A, vec![]);
+    engine.diagnostic = true;
+    let (tx, mut rx) = mpsc::channel(256);
+    let drain = async { while rx.recv().await.is_some() {} };
+    let scanner = Scanner::new()?;
+    let run = async {
+        let markets = scanner.discover_config(&engine.c).await?;
+        stream(WS, markets, &mut engine, &tx, &scanner, true).await?;
+        ensure!(engine.metrics.synced > 0, "no verified synchronized book");
+        Ok::<_, anyhow::Error>(engine.report(1))
+    };
+    tokio::select! {r=timeout(Duration::from_secs(seconds),run)=>r.context("smoke timeout without valid mirror")?,_=drain=>bail!("smoke stopped")}
 }
-async fn stream(url: &str, markets: Vec<crate::Market>, e: &mut Engine, tx: &Tx) -> Result<()> {
+async fn stream(
+    url: &str,
+    mut markets: Vec<crate::Market>,
+    e: &mut Engine,
+    tx: &Tx,
+    scanner: &Scanner,
+    smoke: bool,
+) -> Result<Option<Vec<crate::Market>>> {
+    if let Some(active) = e.inventory_market().filter(|m| m.end > now()) {
+        markets.retain(|m| m.id != active.id);
+        markets.push(active.clone());
+    }
     let assets: Vec<_> = markets.iter().flat_map(|m| &m.tokens).collect();
     let mut sock = timeout(Duration::from_secs(12), connect_async(url))
         .await??
@@ -163,9 +216,32 @@ async fn stream(url: &str, markets: Vec<crate::Market>, e: &mut Engine, tx: &Tx)
     let mut ping = last;
     let mut awaiting_pong = false;
     let mut check = last;
-    let refresh = last;
+    let mut refresh = last;
+    let mut polling = futures::stream::FuturesUnordered::new();
+    let config = e.c.clone();
+    let mut scanning = futures::stream::FuturesUnordered::new();
+    let mut poll_at = Instant::now();
+    let mut skip = 0usize;
     loop {
         tokio::select! {
+        Some((market,result))=polling.next(),if !polling.is_empty()=>{
+            match result{
+             Ok(Some(winner))=>emit(e,tx,Event::Resolved{market,winner})?,
+             Err(err)=>warn!(reason=%err,"resolution unavailable"),_=>()
+            }
+        }
+        Some(result)=scanning.next(),if !scanning.is_empty()=>{
+            match result{
+              Ok(list)=>{
+                let list:Vec<crate::Market>=list;
+                if list.len()!=e.books.len()||list.iter().any(|m|e.books.get(&m.id).is_none_or(|p|&p.m!=m)){
+                    if e.stage().is_none()||e.stage()==Some(crate::execution::Stage::AwaitSettlement){return Ok(Some(list))}
+                    refresh=Instant::now()-Duration::from_secs(config.refresh_secs.saturating_sub(5));
+                }
+              },
+              Err(err)=>warn!(reason=%err,"market refresh failed"),
+            }
+        }
         item=sock.next()=>{
         let msg=item.context("ws closed")??;last=Instant::now();
         match msg{
@@ -179,26 +255,45 @@ async fn stream(url: &str, markets: Vec<crate::Market>, e: &mut Engine, tx: &Tx)
         }
         }
         _=beat.tick()=>{
+        if Instant::now()>=poll_at && polling.is_empty(){
+            poll_at=Instant::now()+Duration::from_secs(10);
+            let expired=e.awaiting();
+            if !expired.is_empty(){
+                for i in 0..expired.len().min(4){
+                    let market=expired[(skip+i)%expired.len()].clone();
+                    polling.push(async move{let result=scanner.winner(&market).await;(market.id,result)});
+                }
+                skip=skip.wrapping_add(4);
+            }
+        }
         ensure!(last.elapsed()<Duration::from_secs(22),"heartbeat timeout");
         ensure!(!awaiting_pong||ping.elapsed()<Duration::from_secs(20),"missing PONG");
         if !awaiting_pong&&ping.elapsed()>=Duration::from_secs(9){awaiting_pong=true;sock.send(Message::Text("PING".into())).await?;ping=Instant::now()}
         if !e.risk.kill&&tokio::fs::try_exists(&e.c.kill_file).await?{emit(e,tx,Event::Kill)?}
         emit(e,tx,Event::Beat)?;
-        if e.risk.kill && e.stage().is_none(){return Ok(())}
+        if e.risk.kill && e.stage().is_none(){return Ok(None)}
         if check.elapsed()>Duration::from_secs(30){
         info!(synced=e.metrics.synced,packets=e.metrics.packets,equity=%e.risk.equity,halt=e.risk.halt,"paper status");check=Instant::now();
         }
-        if e.stage().is_none()&&refresh.elapsed().as_secs()>=e.c.refresh_secs{
-        // Refresh metadata and subscriptions together. No outstanding order spans generations.
-        return Ok(())
+        let rollover=e.books.values().any(|p|p.m.up_down&&p.m.end<=now());
+        if scanning.is_empty()&&(refresh.elapsed().as_secs()>=config.refresh_secs||(rollover&&refresh.elapsed().as_secs()>=10)){
+            refresh=Instant::now();
+            scanning.push(scanner.discover_config(&config));
         }
         }
+        }
+        if smoke && e.metrics.synced > 0 {
+            return Ok(None);
         }
     }
+}
+async fn discover(scanner: &Scanner, e: &Engine) -> Result<Vec<crate::Market>> {
+    scanner.discover_config(&e.c).await
 }
 async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
     let scanner = Scanner::new()?;
     let mut pause = 1;
+    let mut next = None;
     loop {
         if tokio::fs::try_exists(&e.c.kill_file).await? && !e.risk.kill {
             emit(e, tx, Event::Kill)?
@@ -206,8 +301,34 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
         if e.risk.kill && e.stage().is_none() {
             return Ok(());
         }
+        if let Some(market) = e.inventory_market().filter(|m| m.end <= now()).cloned() {
+            match scanner.winner(&market).await {
+                Ok(Some(winner)) => emit(
+                    e,
+                    tx,
+                    Event::Resolved {
+                        market: market.id,
+                        winner,
+                    },
+                )?,
+                Ok(None) => (),
+                Err(error) => warn!(reason=%error,"settlement unavailable"),
+            }
+        }
         let before = e.metrics.synced;
-        let result = session(&scanner, e, tx).await;
+        let markets = match next.take() {
+            Some(list) => Ok(list),
+            None => discover(&scanner, e).await,
+        };
+        let result = match markets {
+            Ok(list) => stream(WS, list, e, tx, &scanner, false).await,
+            Err(err) => Err(err),
+        };
+        if let Ok(Some(markets)) = result {
+            next = Some(markets);
+            pause = 1;
+            continue;
+        }
         emit(e, tx, Event::Down)?;
         if let Err(err) = result {
             warn!(reason=%err,backoff=pause,"stream unavailable");
@@ -220,9 +341,15 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
     }
 }
 pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
-    let (tx, mut rx) = mpsc::channel::<Tick>(4096);
-    let (db, mut e) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (tx, mut rx) = mpsc::channel::<Tick>(1024);
+    let limit = e.c.rotate_mib;
+    let (db, mut e, lease) = tokio::task::spawn_blocking(move || -> Result<_> {
         let tag = json!({"mode":e.mode,"record":e.diagnostic,"cfg":e.c}).to_string();
+        let lease = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        lease.try_lock().context("another recorder owns the tape")?;
         let db = create(&path, &tag)?;
         if read(&db, &mut e)? > 0 {
             let reset = Tick {
@@ -232,10 +359,11 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
             e.apply(&reset)?;
             append(&db, &[reset])?;
         }
-        Ok((db, e))
+        Ok((db, e, lease))
     })
     .await??;
     let writer = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _lease = lease;
         let mut batch = Vec::with_capacity(64);
         while let Some(t) = rx.blocking_recv() {
             batch.push(t);
@@ -247,6 +375,7 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
                 }
             }
             append(&db, &batch)?;
+            crate::rotation::rotate(&db, limit)?;
             batch.clear();
         }
         Ok(())
@@ -303,7 +432,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(16);
         let res = timeout(
             Duration::from_secs(3),
-            stream(&url, markets, &mut engine, &tx),
+            stream(&url, markets, &mut engine, &tx, &Scanner::new()?, false),
         )
         .await?;
         assert!(res.is_err());

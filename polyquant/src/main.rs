@@ -19,7 +19,7 @@ struct Cli {
     config: PathBuf,
     #[arg(long, global = true, default_value = "paper.sqlite")]
     db: PathBuf,
-    #[arg(long, global = true, value_enum, default_value = "a")]
+    #[arg(long, global = true, value_enum, default_value = "b")]
     strategy: Mode,
     #[arg(long, global = true)]
     oracle: Option<PathBuf>,
@@ -31,6 +31,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Scan,
+    Smoke,
+    Oracle,
+    Join {
+        #[arg(long)]
+        output: PathBuf,
+    },
     Record {
         #[arg(long)]
         input: Option<PathBuf>,
@@ -97,7 +103,22 @@ async fn main() -> Result<()> {
     c.validate()?;
     ensure!(args.trials > 0);
     let v = match cmd {
-        Command::Scan => json!(Scanner::new()?.discover(c.max_markets).await?),
+        Command::Scan => json!(Scanner::new()?.discover_config(&c).await?),
+        Command::Smoke => {
+            recorder::smoke(c, if args.seconds == 0 { 60 } else { args.seconds }).await?
+        }
+        Command::Oracle => {
+            polyquant::oracle::collect(
+                args.oracle.as_deref().context("--oracle required")?,
+                args.seconds,
+            )
+            .await?
+        }
+        Command::Join { output } => polyquant::oracle::join(
+            &args.db,
+            args.oracle.as_deref().context("--oracle required")?,
+            &output,
+        )?,
         Command::Paper | Command::Record { input: None } => {
             let record = matches!(cmd, Command::Record { .. });
             ensure!(

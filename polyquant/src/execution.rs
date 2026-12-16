@@ -10,6 +10,7 @@ pub enum Stage {
     Partial,
     Failed,
     Unknown,
+    AwaitSettlement,
     Reconciled,
     Merge,
     Unwind,
@@ -51,7 +52,7 @@ pub fn walk(pair: &Pair, i: usize, buy: bool, qty: D, limit: D, factor: D) -> Fi
             .get(&Pair::liquidity_key(i, buy, price))
             .copied()
             .unwrap_or_default();
-        let x = ((size * factor - used).max(D::ZERO))
+        let x = ((size - used).max(D::ZERO) * factor)
             .trunc_with_scale(2)
             .min(qty - fill.qty);
         if x > D::ZERO {
@@ -95,7 +96,7 @@ pub fn execute(
         *pair
             .spent
             .entry(Pair::liquidity_key(i, buy, p))
-            .or_default() += x
+            .or_default() += x / factor
     }
     fill
 }

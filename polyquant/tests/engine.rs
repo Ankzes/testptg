@@ -267,6 +267,7 @@ fn directional_requires_past_matching_signal() {
     let mut p = pair();
     p.m.up_down = true;
     let mut s = Signal {
+        stream: "btc/usd".into(),
         market: p.m.id.clone(),
         ms: T + 10,
         p: 0.72,
@@ -323,4 +324,220 @@ fn unknown_after_restart_stays_blocked() {
     assert!(e.risk.halt);
     assert!(e.risk.locked > D::ZERO);
     assert_eq!(e.risk.cash, dec!(47.60));
+}
+
+fn reconnect(e: &mut Engine, dt: i64) {
+    let mut start = ticks().remove(0);
+    start.ms = T + dt;
+    e.apply(&start).unwrap();
+}
+fn disconnect(e: &mut Engine, dt: i64) {
+    e.apply(&Tick {
+        ms: T + dt,
+        event: Event::Down,
+    })
+    .unwrap()
+}
+fn resolution(dt: i64, winner: usize) -> Tick {
+    Tick {
+        ms: T + dt,
+        event: Event::Resolved {
+            market: pair().m.id,
+            winner,
+        },
+    }
+}
+
+#[test]
+fn pending_merge_restart_once() {
+    let db = recorder::create(std::path::Path::new(":memory:"), "merge").unwrap();
+    recorder::append(&db, &ticks()[..5]).unwrap();
+    recorder::append(
+        &db,
+        &[Tick {
+            ms: T + 500,
+            event: Event::Down,
+        }],
+    )
+    .unwrap();
+    let mut e = engine(0, Mode::B);
+    recorder::read(&db, &mut e).unwrap();
+    assert_eq!(e.stage(), Some(Stage::Unknown));
+    beat(&mut e, 5309);
+    assert_eq!(e.stage(), Some(Stage::Merge));
+    assert_eq!(e.risk.cash, dec!(45.195));
+    assert!(e.risk.locked > D::ZERO);
+    beat(&mut e, 5310);
+    disconnect(&mut e, 5311);
+    beat(&mut e, 5312);
+    assert_eq!(e.risk.cash, dec!(50.18));
+    assert_eq!(e.metrics.merged, 1);
+    assert_eq!(e.risk.locked, D::ZERO);
+}
+#[test]
+fn partial_needs_complete_ledger_and_gtd() {
+    let mut e = engine(4, Mode::B);
+    disconnect(&mut e, 220);
+    reconnect(&mut e, 500);
+    e.apply(&ticks()[5]).unwrap();
+    assert_eq!(e.stage(), Some(Stage::Unknown));
+    let held = e.risk.locked;
+    e.risk.locked -= dec!(0.01);
+    e.apply(&ticks()[8]).unwrap();
+    assert_eq!(e.stage(), Some(Stage::Unknown));
+    e.risk.locked = held;
+    beat(&mut e, 4011);
+    assert_eq!(e.stage(), Some(Stage::Unwind));
+    assert_eq!(e.risk.locked, held);
+    beat(&mut e, 4111);
+    assert_eq!(e.risk.cash, dec!(49.90764));
+    assert!(e.risk.halt);
+    assert_eq!(e.risk.locked, D::ZERO);
+    assert_eq!(e.metrics.censored, 1);
+    assert!(e.metrics.rows.is_empty());
+}
+#[test]
+fn no_fill_restart_cancel_and_requote() {
+    for n in [2, 3] {
+        let mut e = engine(n, Mode::B);
+        disconnect(&mut e, 150);
+        beat(&mut e, 3300);
+        assert!(e.risk.locked > D::ZERO);
+        reconnect(&mut e, 3500);
+        e.apply(&ticks()[8]).unwrap();
+        assert_eq!(e.risk.cash, dec!(50));
+        assert_eq!(e.risk.locked, D::ZERO);
+        assert!(!e.risk.halt);
+        e.apply(&ticks()[9]).unwrap();
+        assert_eq!(e.metrics.submitted, 2);
+    }
+}
+#[test]
+fn dust_waits_for_confirmed_payout() {
+    let mut e = engine(3, Mode::B);
+    let mut t = ticks();
+    let Event::Data(raw) = &mut t[3].event else {
+        unreachable!()
+    };
+    *raw = raw.replace("26", "16");
+    e.apply(&t[3]).unwrap();
+    e.apply(&t[5]).unwrap();
+    e.apply(&t[6]).unwrap();
+    beat(&mut e, 2120);
+    assert_eq!(e.stage(), Some(Stage::AwaitSettlement));
+    assert_eq!(e.metrics.dust, 1);
+    beat(&mut e, 300001);
+    assert_eq!(e.risk.cash, dec!(49.755));
+    assert!(e.risk.locked > D::ZERO);
+    e.apply(&resolution(300010, 0)).unwrap();
+    assert_eq!(e.risk.cash, dec!(50.255));
+    assert_eq!(e.risk.locked, D::ZERO);
+    e.apply(&resolution(300011, 0)).unwrap();
+    assert_eq!(e.metrics.settled, 1);
+}
+#[test]
+fn failed_exit_no_synthetic_sale() {
+    let mut e = engine(4, Mode::B);
+    let t = ticks();
+    e.apply(&t[5]).unwrap();
+    e.apply(&t[6]).unwrap();
+    beat(&mut e, 2120);
+    beat(&mut e, 5000);
+    assert_eq!(e.metrics.no_exit, 1);
+    assert!(e.risk.halt);
+    assert!(e.risk.locked > D::ZERO);
+    e.apply(&resolution(300001, 1)).unwrap();
+    assert_eq!(e.risk.cash, dec!(47.595));
+    assert_eq!(e.metrics.settled, 1);
+    assert_eq!(e.metrics.fees, D::ZERO);
+}
+#[test]
+fn c_holds_to_outcome_and_never_uses_terminal_ev_for_a_sale() {
+    let p = pair();
+    let mut e = Engine::new(
+        cfg(),
+        Mode::C,
+        vec![polyquant::research::Signal {
+            ms: T + 1,
+            market: p.m.id,
+            end: p.m.end,
+            stream: "btc/usd".into(),
+            p: 0.8,
+            margin: 0.05,
+        }],
+    );
+    for t in ticks().iter().take(4) {
+        e.apply(t).unwrap()
+    }
+    beat(&mut e, 100000);
+    assert_eq!(e.stage(), Some(Stage::AwaitSettlement));
+    assert_eq!(e.metrics.unwinds, 0);
+    assert!(e.risk.locked > D::ZERO);
+    e.apply(&resolution(300100, 0)).unwrap();
+    assert_eq!(e.risk.cash, dec!(52.595));
+}
+#[test]
+fn maker_limits_and_adverse_reprice() {
+    let mut p = pair();
+    let c = cfg();
+    for b in &mut p.b {
+        b.bids.insert(dec!(0.48), dec!(60));
+        b.asks.insert(dec!(0.52), dec!(60));
+    }
+    let plan = strategy::maker(&p, &c, Mode::B, None, T).unwrap();
+    assert_eq!(plan.size, [dec!(6); 2]);
+    let mut fake = plan;
+    fake.limit = [dec!(0.5); 2];
+    fake.size = [dec!(5); 2];
+    fake.net = dec!(1);
+    assert!(Risk::new(&c).reserve(&c, &p, &fake, T).is_err());
+    let mut e = engine(4, Mode::B);
+    let mut t = ticks().remove(5);
+    let Event::Data(raw) = &mut t.event else {
+        unreachable!()
+    };
+    *raw = raw.replace("0.48", "0.46").replace("0.52", "0.54");
+    e.apply(&t).unwrap();
+    assert_eq!(e.metrics.adverse_cancels, 1);
+    beat(&mut e, 1110);
+    assert_eq!(e.stage(), Some(Stage::Unwind));
+}
+#[test]
+fn unsupported_clears_and_marks_expire() {
+    let mut e = engine(4, Mode::B);
+    e.apply(&Tick {
+        ms: T + 250,
+        event: Event::Unsupported("bad".into()),
+    })
+    .unwrap();
+    assert_eq!(e.metrics.unsupported, 1);
+    assert_eq!(e.stage(), Some(Stage::Unknown));
+    assert!(e.books.is_empty());
+    beat(&mut e, 300011);
+    assert!(e.metrics.marks.is_empty());
+}
+
+#[test]
+fn unwind_floor_is_bound_before_latency() {
+    let mut e = engine(4, Mode::B);
+    let mut t = ticks();
+    for item in &t[5..7] {
+        e.apply(item).unwrap()
+    }
+    beat(&mut e, 2120);
+    t[7].ms = T + 2220;
+    let Event::Data(raw) = &mut t[7].event else {
+        unreachable!()
+    };
+    *raw = raw
+        .replace("0.48", "0.45")
+        .replace("0.52", "0.55")
+        .replace("1800000003000", "1800000002210");
+    e.apply(&t[7]).unwrap();
+    assert_eq!(e.metrics.no_exit, 1);
+    assert_eq!(e.risk.cash, dec!(47.595));
+    assert_eq!(e.stage(), Some(Stage::Unwind));
+    beat(&mut e, 2320);
+    assert_eq!(e.risk.locked, D::ZERO);
+    assert_eq!(e.risk.cash, dec!(49.75837));
 }
