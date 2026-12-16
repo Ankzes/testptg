@@ -1,0 +1,30 @@
+name: Polyquant
+on:
+  push:
+    paths: ['polyquant/**', '.github/workflows/polyquant.yml']
+  pull_request:
+    paths: ['polyquant/**', '.github/workflows/polyquant.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: polyquant
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup override set stable
+      - run: cargo fmt --check
+      - run: cargo check --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Public CLOB and WebSocket smoke
+        if: github.event_name != 'pull_request'
+        continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
+        run: cargo run --locked -- smoke --seconds 90
