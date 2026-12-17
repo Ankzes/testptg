@@ -14,15 +14,16 @@ const decimal=v=>String(v).replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'');
 async function investigate(label,print,taker) {
   // A finite block-time search window for diagnostics only, no execution clock.
   const sec=Math.floor(Number(print.timestamp)/1000);
-  const q=new URLSearchParams({condition:print.market,taker_only:String(taker),start:String(sec-60),end:String(sec+180),limit:'100'});
+  const q=new URLSearchParams({condition:print.market,taker_only:String(taker),start:String(sec-10),end:String(sec+30),limit:'100'});
   let rows=0,pages=0,hashes=0,candidates=0,more=false;
   const tx=new Set(),cursors=new Set(),lags=[];
   do {
     const {data,pagination}=await query(base+'?'+q);
+    if(data===null && !pagination?.next_cursor)break;
     if(!Array.isArray(data)||!pagination)throw Error('unexpected V2 envelope');
     pages++;
     for(const t of data){
-      if(t.condition_id!==print.market || !Number.isSafeInteger(t.timestamp)||t.timestamp<sec-60||t.timestamp>sec+180)throw Error('filter mismatch');
+      if(t.condition_id!==print.market || !Number.isSafeInteger(t.timestamp)||t.timestamp<sec-10||t.timestamp>sec+30)throw Error('filter mismatch '+JSON.stringify({label,condition:t.condition_id===print.market,timestamp:t.timestamp,sec}));
       rows++;
       if(/^0x[0-9a-f]{64}$/i.test(t.transaction_hash)){
         hashes++;
