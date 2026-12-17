@@ -66,3 +66,11 @@ impl Depth {
         used
     }
 }
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    #[default]
+    Baseline,
+    Hold,
+}

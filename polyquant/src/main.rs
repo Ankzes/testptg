@@ -2,7 +2,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use polyquant::{
-    Config, maker::Model, paper::Engine, recorder, research, scanner::Scanner, strategy::Mode,
+    Config,
+    maker::{Model, Policy},
+    paper::Engine,
+    recorder, research,
+    scanner::Scanner,
+    strategy::Mode,
 };
 use serde_json::{Value, json};
 use std::{
@@ -48,6 +53,8 @@ enum Command {
         read_only: bool,
         #[arg(long, value_enum, default_value = "strict")]
         model: Model,
+        #[arg(long, value_enum, default_value = "baseline")]
+        policy: Policy,
     },
     Backtest {
         #[arg(long)]
@@ -143,14 +150,20 @@ async fn main() -> Result<()> {
         }
         Command::Benchmark { iterations } => benchmark(c, iterations)?,
         Command::Replay { .. } | Command::Backtest { .. } => {
-            let model = if let Command::Replay { model, read_only } = cmd {
+            let (model, policy) = if let Command::Replay {
+                model,
+                policy,
+                read_only,
+            } = cmd
+            {
                 ensure!(
-                    model == Model::Strict || (args.strategy == Mode::B && read_only),
+                    (model == Model::Strict && policy == Policy::Baseline)
+                        || (args.strategy == Mode::B && read_only),
                     "execution scenarios require replay --read-only --strategy b"
                 );
-                model
+                (model, policy)
             } else {
-                Model::Strict
+                (Model::Strict, Policy::Baseline)
             };
             let modes = if matches!(cmd, Command::Backtest { all: true }) {
                 if args.oracle.is_some() {
@@ -176,14 +189,15 @@ async fn main() -> Result<()> {
                     vec![]
                 };
                 for &d in &delays {
-                    let e = Engine::new(
-                        Config {
-                            delay_ms: d,
-                            ..c.clone()
-                        },
-                        mode,
-                        signals.clone(),
-                    );
+                    let cfg = Config {
+                        delay_ms: d,
+                        ..c.clone()
+                    };
+                    let e = if mode == Mode::B {
+                        Engine::maker_replay(cfg, model, policy)
+                    } else {
+                        Engine::new(cfg, mode, signals.clone())
+                    };
                     if matches!(
                         cmd,
                         Command::Replay {
@@ -195,11 +209,7 @@ async fn main() -> Result<()> {
                             &args.db,
                             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                         )?;
-                        let mut e = if model != Model::Strict {
-                            Engine::maker_replay(e.c, model)
-                        } else {
-                            e
-                        };
+                        let mut e = e;
                         let batches = recorder::read(&db, &mut e)?;
                         ensure!(batches > 0 && e.metrics.packets > 0, "empty recording");
                         let mut report = e.report(trials);

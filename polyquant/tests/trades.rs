@@ -222,12 +222,16 @@ fn cli_read_only_does_not_append_experiment() {
     std::fs::remove_file(path).unwrap();
 }
 
-use polyquant::maker::Model;
+use polyquant::maker::{Model, Policy};
 
 fn simulation(model: Model) -> Engine {
+    simulate(model, Policy::Baseline)
+}
+fn simulate(model: Model, policy: Policy) -> Engine {
     let mut e = Engine::maker_replay(
         toml::from_str(include_str!("../config.toml")).unwrap(),
         model,
+        policy,
     );
     for i in 0..3 {
         e.apply(&tick(i)).unwrap()
@@ -315,4 +319,73 @@ fn scenarios_cannot_replay_pre_disconnect_print() {
         assert_eq!(e.metrics.fills, 0);
         assert_eq!(e.metrics.maker.queue_depleted, dec!(0));
     }
+}
+
+fn improve_bid() -> Value {
+    let mut v = delta(900, 2, "30");
+    v["price_changes"][0]["price"] = json!("0.49");
+    v["price_changes"][1]["price"] = json!("0.51");
+    v
+}
+
+#[test]
+fn hold_does_not_jump_better_orders_or_extend_expiry() {
+    for policy in [Policy::Baseline, Policy::Hold] {
+        let mut e = simulate(Model::AnonymousConservative, policy);
+        send(&mut e, improve_bid());
+        send(&mut e, anon(920, "50", false));
+        assert_eq!(e.metrics.fills, 0);
+        e.apply(&Tick {
+            ms: T + 1110,
+            event: Event::Beat,
+        })
+        .unwrap();
+        if policy == Policy::Baseline {
+            assert_eq!(e.metrics.maker.cancel_reasons["best_bid_changed"], 1);
+        } else {
+            assert_eq!(e.metrics.maker.held_cycles, 1);
+            assert_eq!(e.metrics.maker.execution["better_bid_ahead"], 1);
+            assert_eq!(e.stage(), Some(Stage::Resting));
+            for (ms, seq) in [(2000, 3), (3100, 4)] {
+                let mut packet = improve_bid();
+                packet["timestamp"] = json!(T + ms);
+                for leg in packet["price_changes"].as_array_mut().unwrap() {
+                    leg["seq"] = json!(seq);
+                }
+                e.apply(&Tick {
+                    ms: T + ms,
+                    event: Event::Data(packet.to_string()),
+                })
+                .unwrap();
+            }
+            e.apply(&Tick {
+                ms: T + 3210,
+                event: Event::Beat,
+            })
+            .unwrap();
+            assert_eq!(e.metrics.maker.cancel_reasons["quote_timeout"], 1);
+        }
+    }
+}
+
+#[test]
+fn hold_rejects_lost_level_and_censors_stale_book() {
+    let mut e = simulate(Model::AnonymousConservative, Policy::Hold);
+    send(&mut e, improve_bid());
+    send(&mut e, delta(960, 3, "0"));
+    e.apply(&Tick {
+        ms: T + 1110,
+        event: Event::Beat,
+    })
+    .unwrap();
+    assert_eq!(e.metrics.maker.cancel_reasons["best_bid_changed"], 1);
+    let mut e = simulate(Model::AnonymousConservative, Policy::Hold);
+    send(&mut e, improve_bid());
+    e.apply(&Tick {
+        ms: T + 2500,
+        event: Event::Beat,
+    })
+    .unwrap();
+    assert_eq!(e.stage(), Some(Stage::Unknown));
+    assert!(e.risk.locked > dec!(0));
 }

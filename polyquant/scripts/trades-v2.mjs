@@ -18,7 +18,8 @@ const decimal=v=>String(v).replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'');
 async function investigate(label,print,taker) {
   // A finite block-time search window for diagnostics only, no execution clock.
   const sec=Math.floor(Number(print.timestamp)/1000);
-  const q=new URLSearchParams({condition:print.market,taker_only:String(taker),start:String(sec-10),end:String(sec+30),limit:'500'});
+  // start and end apply only to user queries. Filter condition pages locally.
+  const q=new URLSearchParams({condition:print.market,taker_only:String(taker),limit:'500'});
   let outside=0,rows=0,pages=0,hashes=0,candidates=0,more=false;
   const tx=new Set(),cursors=new Set(),lags=[];
   do {

@@ -1,7 +1,7 @@
 use crate::{
     Config, D, Market,
     execution::{self, Stage, walk},
-    maker::{Depth, Model},
+    maker::{Depth, Model, Policy},
     merge::Pending,
     metrics::Metrics,
     orderbook::{Pair, Trade, parse},
@@ -62,6 +62,7 @@ struct Cycle {
     taker_delay: i64,
     expire: i64,
     cancel: Option<i64>,
+    held: bool,
     cancel_reason: &'static str,
     first: Option<i64>,
     initial: D,
@@ -111,6 +112,7 @@ pub struct Engine {
     last_rtt: Option<(i64, i64)>,
     pub diagnostic: bool,
     model: Model,
+    policy: Policy,
 }
 impl Engine {
     pub fn new(c: Config, mode: Mode, signals: Vec<Signal>) -> Self {
@@ -134,11 +136,13 @@ impl Engine {
             last_rtt: None,
             diagnostic: false,
             model: Model::Strict,
+            policy: Policy::Baseline,
         }
     }
-    pub fn maker_replay(c: Config, model: Model) -> Self {
+    pub fn maker_replay(c: Config, model: Model, policy: Policy) -> Self {
         Self {
             model,
+            policy,
             ..Self::new(c, Mode::B, vec![])
         }
     }
@@ -546,6 +550,7 @@ impl Engine {
                 due,
                 expire,
                 cancel: None,
+                held: false,
                 cancel_reason: "unset",
                 first: None,
                 initial: self.risk.cash,
@@ -694,6 +699,12 @@ impl Engine {
                     && *same_ms_seq != p.b[t.side].cursor.as_ref().map(|(_, n)| *n)
                 {
                     Some("cursor_changed")
+                } else if (self.policy == Policy::Hold || self.model != Model::Strict)
+                    && p.b[t.side]
+                        .bid()
+                        .is_some_and(|bid| bid > x.plan.limit[t.side])
+                {
+                    Some("better_bid_ahead")
                 } else if t.p != x.plan.limit[t.side] {
                     Some("wrong_price")
                 } else {
@@ -775,8 +786,24 @@ impl Engine {
             }
             let reprice =
                 (0..2).any(|i| x.plan.size[i] > x.qty[i] && p.b[i].bid() != Some(x.plan.limit[i]));
+            // Keep the original reservation, expiry and queue. A better displayed
+            // bid takes priority. Never extend a partial or a pending cancel.
+            let keep = reprice
+                && self.policy == Policy::Hold
+                && x.cancel.is_none()
+                && ms < x.expire
+                && x.first.is_none()
+                && !x.disabled.contains(&true)
+                && x.plan.lock(p, c) == r.locked
+                && ms + x.delay + x.taker_delay + c.merge_ms + c.unhedged_ms + c.quote_ms < p.m.end
+                && (0..2).all(|i| p.b[i].bids.contains_key(&x.plan.limit[i]))
+                && r.validate(c, p, &x.plan, ms).is_ok();
+            if keep && !x.held {
+                x.held = true;
+                m.maker.held_cycles += 1;
+            }
             if x.cancel.is_none()
-                && (reprice
+                && ((reprice && !keep)
                     || adverse
                     || ms >= x.expire
                     || r.kill
@@ -974,7 +1001,7 @@ impl Engine {
         let closed = self.cycle.as_ref().map_or(r.cash, |x| x.initial) - self.c.capital;
         let markouts: [Option<D>; 5] =
             std::array::from_fn(|i| m.markout_sum[i].checked_div(D::from(m.markout_n[i])));
-        let comparison = json!({"model":self.model,"assumption":self.model.assumption(),"confirmed_fills":false,
+        let comparison = json!({"model":self.model,"policy":self.policy,"held_cycles":m.maker.held_cycles,"assumption":self.model.assumption(),"confirmed_fills":false,
           "reliability":if self.model!=Model::Strict{"scenario_only"}else if m.maker.sell==m.maker.sell_missing_id{"no_identifiable_sell"}else{"identified_print_simulation"},
           "submitted":m.submitted,"fills":m.fills,"filled_cycles":m.maker.filled_cycles,
           "fill_ratio":D::from(m.maker.filled_cycles).checked_div(D::from(m.submitted)),
@@ -986,6 +1013,6 @@ impl Engine {
  "realized_closed":closed,"open_pnl":r.equity-self.c.capital-closed,"rebates":m.rebates,"trading_net":r.equity-self.c.capital,
  "inventory":self.cycle.as_ref().map(|x|(&x.id,x.qty)),"halted":r.halt||r.kill||r.streak>=3,"metrics":m,"feed_age_ms":m.latency(),
  "closed_market_pnl":by_market,"cycles":m.rows.len() as u64+m.omitted_cycles,"fill_cycles_per_submission":if m.submitted>0{Some(m.rows.len() as f64/m.submitted as f64)}else{None},
- "net_per_entry_fill":closed.checked_div(D::from(m.fills)),"lock_ms_open":self.cycle.as_ref().map(|x| self.ms-x.start),"statistics":if self.model!=Model::Strict{json!({"inference":null,"reason":"scenario only"})}else if m.omitted_cycles>0||m.censored>0||self.cycle.is_some(){json!({"inference":null,"reason":"incomplete or censored sample"})}else{summarize(&m.rows,trials)},"live":"NO-GO"})
+ "net_per_entry_fill":closed.checked_div(D::from(m.fills)),"lock_ms_open":self.cycle.as_ref().map(|x| self.ms-x.start),"statistics":if self.policy!=Policy::Baseline||self.model!=Model::Strict{json!({"inference":null,"reason":"scenario only"})}else if m.omitted_cycles>0||m.censored>0||self.cycle.is_some(){json!({"inference":null,"reason":"incomplete or censored sample"})}else{summarize(&m.rows,trials)},"live":"NO-GO"})
     }
 }
