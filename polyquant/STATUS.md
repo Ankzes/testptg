@@ -61,3 +61,5 @@
 
 ## Data API V2
 На improved.sqlite 25 445 сделок без идентификатора. Повторный аудит ID не нужен. Первая проверка V2 через CI сверяет официальный контракт и поля данных, так как Cloud возвращает 403 CONNECT. Данные API не передаются в Replay.
+
+[Схема V2 и ответ](https://github.com/Ankzes/testptg/actions/runs/50062713780) подтверждают data/pagination, фильтры condition, taker_only, start/end, пагинацию next_cursor. timestamp — время блока в секундах. В scripts/trades-v2.mjs добавлено ограниченное сравнение с публичным WS примером из CI 49997066631 и свежим print. До 5 страниц по 100, без переноса атрибуции в движок.

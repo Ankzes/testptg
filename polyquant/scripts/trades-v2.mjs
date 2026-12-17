@@ -8,6 +8,42 @@ async function query(url) {
 const schema=await fetch('https://docs.polymarket.com/api-reference/feeds/list-trades.md',{signal:AbortSignal.timeout(12000)});
 const lines=(await schema.text()).split('\n');
 console.log('V2 schema',schema.status,JSON.stringify(lines.filter(x=>/name:|cursor|taker.only|timestamp|transaction.hash|paginat|condition.id/i.test(x)).slice(0,65)).slice(0,3500));
-const sample=await query(base+'?limit=2&taker_only=true');
-const rows=Array.isArray(sample)?sample:sample.data??sample.trades;
-console.log('V2 response',JSON.stringify({envelope:Object.keys(sample),fields:Object.keys(rows?.[0]??{}),count:rows?.length}));
+const historical='0x01654099c26c3c0c4efaf40ccf322cb71c000000000000000000000000000000';
+const firstPrint={market:historical,asset_id:'631210259239027576083755750570531892302705366524566925939477472499019546625',side:'BUY',price:'0.56',size:'9.99',timestamp:'1797490968033'};
+const decimal=v=>String(v).replace(/(\.\d*?)0+$/,'$1').replace(/\.$/,'');
+async function investigate(label,print,taker) {
+  // A finite block-time search window for diagnostics only, no execution clock.
+  const sec=Math.floor(Number(print.timestamp)/1000);
+  const q=new URLSearchParams({condition:print.market,taker_only:String(taker),start:String(sec-60),end:String(sec+180),limit:'100'});
+  let rows=0,pages=0,hashes=0,candidates=0,more=false;
+  const tx=new Set(),cursors=new Set(),lags=[];
+  do {
+    const {data,pagination}=await query(base+'?'+q);
+    if(!Array.isArray(data)||!pagination)throw Error('unexpected V2 envelope');
+    pages++;
+    for(const t of data){
+      if(t.condition_id!==print.market || !Number.isSafeInteger(t.timestamp)||t.timestamp<sec-60||t.timestamp>sec+180)throw Error('filter mismatch');
+      rows++;
+      if(/^0x[0-9a-f]{64}$/i.test(t.transaction_hash)){
+        hashes++;
+        tx.add(t.transaction_hash);
+      }
+      if(t.token_id===print.asset_id&&t.side===print.side&&decimal(t.price)===decimal(print.price)&&decimal(t.size)===decimal(print.size)){
+        candidates++;
+        lags.push(t.timestamp-sec);
+      }
+    }
+    const cursor=pagination.next_cursor;
+    more=!!cursor;
+    if(!more)break;
+    if(cursors.has(cursor))throw Error('repeated cursor');
+    cursors.add(cursor);
+    q.delete('limit');
+    q.set('cursor',cursor);
+  }while(pages<5);
+  console.log('V2 comparison',JSON.stringify({label,taker,pages,rows,hashes,distinct_transactions:tx.size,more,candidates,block_seconds_minus_ws_floor:lags.slice(0,5)}));
+}
+for(const taker of [true,false])await investigate('CI-49997066631',firstPrint,taker);
+const {existsSync,readFileSync}=await import('node:fs');
+const path='public-samples/ws-last_trade_price.json';
+if(existsSync(path))await investigate('recent',JSON.parse(readFileSync(path)),true);
