@@ -34,6 +34,12 @@ pub struct Tick {
     #[serde(flatten)]
     pub event: Event,
 }
+struct ObservedTrade {
+    market: String,
+    trade: Trade,
+    same_ms_seq: Option<u64>,
+}
+
 struct Cycle {
     market: Market,
     prior: Option<(Stage, bool)>,
@@ -257,8 +263,17 @@ impl Engine {
                         .get_mut(&f.market)
                         .context("unsubscribed market")?;
                     let dup = pair.duplicates;
-                    if let Some(tr) = pair.apply(f)? {
-                        trades.push((pair.m.id.clone(), tr))
+                    if let Some(tr) = pair.apply(f)?
+                        && pair.valid(ms, self.c.max_age_ms).is_ok()
+                    {
+                        let b = &pair.b[tr.side];
+                        let same_ms_seq =
+                            b.cursor.as_ref().filter(|_| b.ms == tr.ms).map(|(_, n)| *n);
+                        trades.push(ObservedTrade {
+                            market: pair.m.id.clone(),
+                            trade: tr,
+                            same_ms_seq,
+                        })
                     }
                     self.metrics.duplicates += pair.duplicates - dup;
                 }
@@ -432,7 +447,7 @@ impl Engine {
         }
         Ok(())
     }
-    fn advance(&mut self, trades: &[(String, Trade)]) -> Result<()> {
+    fn advance(&mut self, trades: &[ObservedTrade]) -> Result<()> {
         let Some(x) = self.cycle.as_mut() else {
             return Ok(());
         };
@@ -493,7 +508,8 @@ impl Engine {
                 Stage::Failed
             };
         }
-        if x.stage == Stage::Submitted && ms >= x.due {
+        let activating = x.stage == Stage::Submitted && ms >= x.due;
+        if activating {
             if !good {
                 x.freeze(r);
                 return Ok(());
@@ -528,22 +544,33 @@ impl Engine {
                 r.mark(ms, D::ZERO);
                 return Ok(());
             }
-            for (id, t) in trades {
+            for ObservedTrade {
+                market: id,
+                trade: t,
+                same_ms_seq,
+            } in trades
+            {
                 if x.seen.len() >= 8192 {
                     x.freeze(r);
                     return Ok(());
                 }
                 if id != &x.id
                     || x.disabled[t.side]
-                    || t.ms <= p.b[t.side].ms
+                    || t.ms < p.b[t.side].ms
+                    || (t.ms == p.b[t.side].ms
+                        && (activating
+                            || *same_ms_seq != p.b[t.side].cursor.as_ref().map(|(_, n)| *n)))
                     || t.ms <= x.due
                     || t.ms > ms
                     || ms - t.ms > c.max_age_ms
                     || t.ms >= x.cancel.unwrap_or(i64::MAX)
                     || t.ms >= x.expire + x.delay
                     || t.p != x.plan.limit[t.side]
-                    || !x.seen.insert(t.key.clone())
                 {
+                    continue;
+                }
+                if !x.seen.insert(t.key.clone()) {
+                    m.duplicates += 1;
                     continue;
                 }
                 let i = t.side;
@@ -555,7 +582,7 @@ impl Engine {
                     r.cash -= q * t.p;
                     m.turnover += q * t.p;
                     x.qty[i] += q;
-                    x.last_fill[i] = t.ms;
+                    x.last_fill[i] = x.last_fill[i].max(t.ms);
                     x.ledger[i] += q;
                     m.maker_volume += q * t.p;
                     x.first.get_or_insert(ms);

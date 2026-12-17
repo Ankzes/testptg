@@ -115,6 +115,7 @@ pub struct Frame {
     price: Option<D>,
     size: Option<D>,
     transaction_hash: Option<String>,
+    trade_id: Option<String>,
 }
 pub fn parse(s: &str) -> Result<Vec<Frame>> {
     if s.trim_start().starts_with('[') {
@@ -315,15 +316,38 @@ impl Pair {
                 }
             }
             "last_trade_price" if f.side.as_deref() == Some("SELL") => {
-                let (Some(key), Some(p), Some(q)) = (f.transaction_hash, f.price, f.size) else {
+                let (Some(p), Some(q)) = (f.price, f.size) else {
                     return Ok(None);
                 };
-                if key.is_empty() {
+                check(&self.m, p, q)?;
+                if q.is_zero() {
                     return Ok(None);
                 }
-                check(&self.m, p, q)?;
+                let side = self.idx(asset)?;
+                let identity = |s: &str| {
+                    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())
+                };
+                let key = if let Some(id) =
+                    f.trade_id.as_deref().map(str::trim).filter(|s| identity(s))
+                {
+                    format!("trade:{id}")
+                } else if let Some(tx) = f
+                    .transaction_hash
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| identity(s))
+                {
+                    format!(
+                        "tx:{}:{side}:{}:{}:{ms}",
+                        tx.to_ascii_lowercase(),
+                        p.normalize(),
+                        q.normalize()
+                    )
+                } else {
+                    return Ok(None);
+                };
                 return Ok(Some(Trade {
-                    side: self.idx(asset)?,
+                    side,
                     p,
                     q,
                     key,

@@ -336,7 +336,7 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
             pause = 1;
             continue;
         }
-        emit(e, tx, Event::Down)?;
+        down(e, tx).await?;
         if let Err(err) = result {
             warn!(reason=%err,backoff=pause,"stream unavailable");
             if e.metrics.synced > before {
@@ -347,18 +347,77 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
         }
     }
 }
+async fn down(e: &mut Engine, tx: &Tx) -> Result<()> {
+    let permit = tx
+        .reserve()
+        .await
+        .context("recorder closed before disconnect")?;
+    let tick = Tick {
+        ms: now(),
+        event: Event::Down,
+    };
+    e.apply(&tick)?;
+    permit.send(tick);
+    Ok(())
+}
+
+fn write_queue(
+    db: &Connection,
+    path: &Path,
+    rx: &mut mpsc::Receiver<Tick>,
+    limit: u64,
+) -> Result<()> {
+    let mut batch = Vec::with_capacity(64);
+    let mut last_check = std::time::Instant::now();
+    let mut incoming = 0usize;
+    while let Some(t) = rx.blocking_recv() {
+        let mut current = Some(t);
+        let mut payload = 0usize;
+        if rx.is_empty() {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        while let Some(t) = current {
+            payload += match &t.event {
+                Event::Data(raw) | Event::Unsupported(raw) => raw.len(),
+                Event::Start(markets) => markets
+                    .iter()
+                    .map(|m| m.rules.len() + m.slug.len() + 1024)
+                    .sum(),
+                _ => 128,
+            };
+            batch.push(t);
+            if batch.len() >= 64 || payload >= 4 << 20 {
+                break;
+            }
+            current = rx.try_recv().ok();
+        }
+        incoming += payload;
+        if incoming >= 16 << 20 || last_check.elapsed() >= Duration::from_secs(3) {
+            crate::rotation::check_space(path, 0)?;
+            incoming = 0;
+            last_check = std::time::Instant::now();
+        }
+        append(db, &batch)?;
+        crate::rotation::rotate(db, limit)?;
+        batch.clear();
+    }
+    Ok(())
+}
+
 pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
     let (tx, mut rx) = mpsc::channel::<Tick>(1024);
     let limit = e.c.rotate_mib;
-    let (db, mut e, lease) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (db, mut e, lease, path) = tokio::task::spawn_blocking(move || -> Result<_> {
         let tag = json!({"mode":e.mode,"record":e.diagnostic,"cfg":e.c}).to_string();
         let lease = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)?;
         lease.try_lock().context("another recorder owns the tape")?;
+        crate::rotation::check_space(&path, 0)?;
         let db = create(&path, &tag)?;
         if read(&db, &mut e)? > 0 {
+            crate::rotation::check_space(&path, 0)?;
             let reset = Tick {
                 ms: now(),
                 event: Event::Down,
@@ -366,30 +425,22 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
             e.apply(&reset)?;
             append(&db, &[reset])?;
         }
-        Ok((db, e, lease))
+        Ok((db, e, lease, path))
     })
     .await??;
     let writer = tokio::task::spawn_blocking(move || -> Result<()> {
         let _lease = lease;
-        let mut batch = Vec::with_capacity(64);
-        while let Some(t) = rx.blocking_recv() {
-            batch.push(t);
-            std::thread::sleep(Duration::from_millis(12));
-            while batch.len() < 64 {
-                match rx.try_recv() {
-                    Ok(t) => batch.push(t),
-                    Err(_) => break,
-                }
-            }
-            append(&db, &batch)?;
-            crate::rotation::rotate(&db, limit)?;
-            batch.clear();
-        }
-        Ok(())
+        write_queue(&db, &path, &mut rx, limit)
     });
     let mut shutdown = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let result = tokio::select! {r=feed(&mut e,&tx)=>r,_=sleep(Duration::from_secs(seconds)),if seconds>0=>Ok(()),r=tokio::signal::ctrl_c()=>r.map_err(Into::into),_=shutdown.recv()=>Ok(())};
-    let down = emit(&mut e, &tx, Event::Down);
+    let result = tokio::select! {
+        r=feed(&mut e,&tx)=>r,
+        _=tx.closed()=>Err(anyhow::anyhow!("recorder writer exited")),
+        _=sleep(Duration::from_secs(seconds)),if seconds>0=>Ok(()),
+        r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
+        _=shutdown.recv()=>Ok(())
+    };
+    let down = down(&mut e, &tx).await;
     drop(tx);
     writer.await??;
     result?;
@@ -401,6 +452,25 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn backpressure_preserves_disconnect_order() -> Result<()> {
+        let mut e = Engine::new(
+            toml::from_str(include_str!("../config.toml"))?,
+            Mode::B,
+            vec![],
+        );
+        let (tx, mut rx) = mpsc::channel(1);
+        emit(&mut e, &tx, Event::Beat)?;
+        assert!(emit(&mut e, &tx, Event::Kill).is_err());
+        assert!(!e.risk.kill);
+        let (sent, first) = tokio::join!(down(&mut e, &tx), rx.recv());
+        sent?;
+        assert!(matches!(first.unwrap().event, Event::Beat));
+        assert!(matches!(rx.recv().await.unwrap().event, Event::Down));
+        assert_eq!(e.metrics.disconnects, 1);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn ws_round_trip() -> Result<()> {
         let mut lines = include_str!("../fixtures/demo.jsonl").lines();

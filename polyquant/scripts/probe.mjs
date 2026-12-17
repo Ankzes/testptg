@@ -45,7 +45,7 @@ await Promise.all([CLOB,GAMMA,WS,docs].map(async url=>{
   try {await lookup(host);log(host,'dns ok')}catch(e){log(host,e.code)}
 }));
 for(const k of ['version','time'])log(k,await get(k,CLOB+'/'+k));
-const tasks=[capture('wss://ws-live-data.polymarket.com',{action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:''}]},'rtds')];
+const tasks=[capture('wss://ws-live-data.polymarket.com',{action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:JSON.stringify({symbol:'btc/usd'})}]},'rtds')];
 for(const page of ['nex','nex/market-feed-sequencing','trading/fees','api-reference/markets/get-clob-market-info']){
   tasks.push(get(page.split('/').pop(),docs+'/'+page+'.md',false).then(s=>{
     if(s)log(page,s.split('\n').filter(l=>/delay|taker|itode|secondsDelay|\bsd\b|\bms\b|rounding|decimals|collateral|fee.*shares|epoch/i.test(l)).slice(0,25));
@@ -64,3 +64,10 @@ for(const symbol of ['btc','eth'])for(const duration of [5,15]){
 }
 if(ids.length)tasks.push(capture(WS,{type:'market',assets_ids:ids,initial_dump:true},'ws'));
 await Promise.all(tasks);
+const index=await get('docs-index',docs+'/llms.txt',false);
+const paths=[...new Set((index||'').match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]+\.md/g))].filter(u=>/delay|changelog|nex\/|rebates|sports|rtds/.test(u));
+log('references',paths);
+for(const u of paths.filter(u=>!u.includes('sequencing')).slice(0,14)){
+  const s=await get(u.split('/').pop().slice(0,-3),u,false);
+  if(s)log('details-'+u.split('/').pop(),s.split('\n').filter(l=>/\b(100|150|250|350|500)\s?(ms|milliseconds)|delay|precision|rounded|eligib|crypto_prices_chainlink/i.test(l)).slice(0,18));
+}

@@ -1,6 +1,40 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
-use std::{fs::File, path::PathBuf};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const DISK_RESERVE: u64 = 256 << 20;
+
+pub(crate) fn check_space(path: &Path, transient_bytes: u64) -> Result<()> {
+    let output = Command::new("/usr/bin/df")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .args(["--output=avail", "-B1", "--"])
+        .arg(path)
+        .output()
+        .context("GNU df required for recorder disk guard")?;
+    ensure!(
+        output.status.success(),
+        "cannot measure free space for recording"
+    );
+    let available = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .nth(1)
+        .context("missing available space")?
+        .trim()
+        .parse::<u64>()?;
+    let required = DISK_RESERVE
+        .checked_add(transient_bytes)
+        .context("oversized recording")?;
+    ensure!(
+        available >= required,
+        "recording stopped: {available} bytes free, {required} required including reserve"
+    );
+    Ok(())
+}
 
 fn segment_path(db: &Connection, token: &str) -> Result<PathBuf> {
     ensure!(
@@ -56,6 +90,20 @@ pub fn rotate(db: &Connection, limit_mib: u64) -> Result<()> {
     ensure!(tail > first, "tape truncated");
     let token: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
     let path = segment_path(db, &token)?;
+    let page_size: u64 = tx
+        .pragma_query_value(None, "page_size", |r| r.get::<_, i64>(0))?
+        .try_into()?;
+    let pages: u64 = tx
+        .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))?
+        .try_into()?;
+    let transient_bytes = pages
+        .checked_mul(page_size)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .context("oversized tape")?;
+    check_space(
+        path.parent().context("missing archive directory")?,
+        transient_bytes,
+    )?;
     let file = File::create_new(&path).with_context(|| format!("creating {}", path.display()))?;
     let mut part = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     part.execute_batch(
@@ -136,12 +184,29 @@ pub fn archives(db: &Connection, mut f: impl FnMut(&[u8], i64) -> Result<()>) ->
         }
         ensure!(count == last, "truncated segment ending at {last}");
     }
+    if count > 0 {
+        let first: Option<i64> = db.query_row("SELECT min(id) FROM tape", [], |row| row.get(0))?;
+        ensure!(
+            first.is_some() && first == count.checked_add(1),
+            "missing active batch after archive {count}"
+        );
+    }
     Ok(usize::try_from(count)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_oversized_rotation() {
+        assert!(
+            check_space(&std::env::temp_dir(), i64::MAX.unsigned_abs())
+                .unwrap_err()
+                .to_string()
+                .contains("recording stopped")
+        );
+    }
+
     #[test]
     fn restart_with_multiple_archives_and_corruption() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!(
@@ -178,6 +243,9 @@ mod tests {
         assert_eq!(values, [(1, 1), (2, 2), (3, 3)]);
         let tail: i64 = db.query_row("SELECT id FROM tape", [], |row| row.get(0))?;
         assert_eq!(tail, 4);
+        db.execute_batch("BEGIN; DELETE FROM tape")?;
+        assert!(archives(&db, |_, _| Ok(())).is_err());
+        db.execute_batch("ROLLBACK")?;
         let token: String = db.query_row(
             "SELECT token FROM tape_segments WHERE first_id=2",
             [],
