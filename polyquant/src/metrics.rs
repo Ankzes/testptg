@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 pub struct Metrics {
     pub rtt_count: u64,
     pub rtt_max_ms: i64,
+    pub subscription_refreshes: u64,
     pub subscriptions: u64,
     pub covered: u64,
     pub unsupported: u64,

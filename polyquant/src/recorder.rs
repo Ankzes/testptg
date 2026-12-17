@@ -364,6 +364,7 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
             Err(err) => Err(err),
         };
         if let Ok(Some(markets)) = result {
+            e.metrics.subscription_refreshes += 1;
             next = Some(markets);
             pause = 1;
             continue;
@@ -372,6 +373,7 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
         if let Err(err) = result {
             let reason = err.to_string();
             let key = [
+                "active cycle feed reset",
                 "conflicting snapshot",
                 "time regression",
                 "regressed book",
@@ -388,7 +390,11 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
             ]
             .into_iter()
             .find(|k| reason.starts_with(k))
-            .unwrap_or("other");
+            .unwrap_or_else(||match err.downcast_ref::<tokio_tungstenite::tungstenite::Error>(){
+                    Some(tokio_tungstenite::tungstenite::Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake))=>"ws reset without close",
+                    Some(_)=>"other websocket error",
+                    None=>"other"
+                });
             *e.metrics.reconnect_reasons.entry(key.into()).or_default() += 1;
             warn!(reason=%err,backoff=pause,"stream unavailable");
             if e.metrics.synced > before {
