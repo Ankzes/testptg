@@ -389,3 +389,26 @@ fn hold_rejects_lost_level_and_censors_stale_book() {
     assert_eq!(e.stage(), Some(Stage::Unknown));
     assert!(e.risk.locked > dec!(0));
 }
+
+#[test]
+fn cli_rejects_scenarios_outside_read_only_b() {
+    for flags in [
+        vec!["--model", "anonymous_conservative"],
+        vec!["--policy", "hold"],
+        vec![
+            "--model",
+            "depth_scenario",
+            "--read-only",
+            "--strategy",
+            "a",
+        ],
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_polyquant"))
+            .arg("replay")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("require replay --read-only"));
+    }
+}

@@ -44,6 +44,11 @@ jobs:
       - run: cargo check --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Verify the read-only maker matrix on synthetic data
+        run: |
+          cargo run --locked -- record --input fixtures/demo.jsonl --db "$RUNNER_TEMP/demo.sqlite" > /dev/null
+          python3 scripts/compare-maker.py --db "$RUNNER_TEMP/demo.sqlite" --binary target/debug/polyquant --out "$RUNNER_TEMP/results" --stress all > /dev/null
+          test "$(wc -l < "$RUNNER_TEMP/results/summary.jsonl")" -eq 54
       - name: Public CLOB and WebSocket smoke
         id: smoke
         if: github.event_name != 'pull_request'
