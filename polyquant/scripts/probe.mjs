@@ -22,16 +22,24 @@ async function capture(url,sub,label) {
   return new Promise(resolve=>{
     const ws=new WebSocket(url);
     const seen=new Set();
+    const trades={BUY:0,SELL:0,other:0,trade_id:0,tx:0,missing:0,seq:0};
     const timeout=setTimeout(()=>{ws.close();resolve()},16000);
     ws.onopen=()=>ws.send(JSON.stringify(sub));
-    ws.onclose=()=>{clearTimeout(timeout);resolve()};
+    ws.onclose=()=>{clearTimeout(timeout);if(label==="ws")log("trade identity",trades);resolve()};
     ws.onerror=()=>log(label,'connection failed');
     ws.onmessage=({data})=>{
       try{
         const decoded=JSON.parse(data);
         for(const m of [decoded].flat()){
           const kind=m.event_type||m.topic;
-          if(!['book','price_change','last_trade_price','crypto_prices_chainlink'].includes(kind)||seen.has(kind))continue;
+          if(kind==="last_trade_price"){
+            trades[["BUY","SELL"].includes(m.side)?m.side:"other"]++;
+            if(m.seq!=null)trades.seq++;
+            if(String(m.trade_id??"").trim())trades.trade_id++;
+            else if(String(m.transaction_hash??"").trim())trades.tx++;
+            else trades.missing++;
+          }
+          if(!['book' ,'price_change','last_trade_price','crypto_prices_chainlink'].includes(kind)||seen.has(kind))continue;
           seen.add(kind);
           save(label+'-'+kind+'.json',JSON.stringify(m));
           log(kind,{...m,bids:m.bids?.slice(-1),asks:m.asks?.slice(-1),price_changes:m.price_changes?.slice(0,2),payload:m.payload&&{...m.payload,data:m.payload.data?.slice(-1)}});
@@ -70,6 +78,12 @@ for(const symbol of ['btc','eth'])for(const duration of [5,15]){
 if(ids.length)tasks.push(capture(WS,{type:'market',assets_ids:ids,initial_dump:true},'ws'));
 await Promise.all(tasks);
 const index=await get('docs-index',docs+'/llms.txt',false);
+const channel=index?.match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]*market-channel\.md/)?.[0];
+if(channel){
+  const schema=await get("market-channel",channel,false);
+  const i=schema?.indexOf('last_trade_price');
+  if(i>=0)log("market trade schema",schema.slice(i,i+900));
+}
 const paths=[...new Set((index||'').match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]+\.md/g))].filter(u=>/delay|changelog|nex\/|rebates|sports|rtds/.test(u));
 log('references',paths);
 for(const u of paths.filter(u=>!u.includes('sequencing')).slice(0,14)){
