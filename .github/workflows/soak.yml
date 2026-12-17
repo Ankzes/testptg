@@ -1,0 +1,33 @@
+name: Polyquant public soak
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: polyquant
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo +stable build --release --locked
+      - name: Record 15 minutes without keys
+        run: |
+          target/release/polyquant record --seconds 900 --db soak.sqlite > report.json
+          python3 - <<'PY'
+          import json
+          r=json.load(open("report.json"))
+          m=r["metrics"]
+          print(json.dumps({k:r[k] for k in ("writer","coverage_pct","queue_peak_pct","metrics")},ensure_ascii=False)[:5000])
+          assert m["sequence_verified"] and m["synced"] and not m["dropped_events"]
+          assert r["writer"]["events"] >= m["packets"]
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-report
+          path: polyquant/report.json
+          retention-days: 5

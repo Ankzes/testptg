@@ -61,6 +61,13 @@ pub struct Pair {
     floors: Floors,
     pub dirty: bool,
     pub duplicates: u64,
+    pub conflicts: u64,
+    pub regressions: u64,
+    pub tick_changes: u64,
+    pub resubscribe: bool,
+    pub skipped: u64,
+    high_ms: [i64; 2],
+    quarantine: [bool; 2],
     pub snapshots: u64,
     pub updates: u64,
     pub advanced: [bool; 2],
@@ -113,6 +120,8 @@ pub struct Frame {
     asks: Option<Vec<Level>>,
     epoch: Option<String>,
     seq: Option<Number>,
+    old_tick_size: Option<D>,
+    new_tick_size: Option<D>,
     price_changes: Option<Vec<Change>>,
     side: Option<String>,
     price: Option<D>,
@@ -154,6 +163,13 @@ impl Pair {
             floors: Default::default(),
             dirty: false,
             duplicates: 0,
+            conflicts: 0,
+            regressions: 0,
+            tick_changes: 0,
+            resubscribe: false,
+            skipped: 0,
+            high_ms: [0; 2],
+            quarantine: [false; 2],
             snapshots: 0,
             updates: 0,
             advanced: [false; 2],
@@ -163,6 +179,10 @@ impl Pair {
         if buy { (1 - i, D::ONE - p) } else { (i, p) }
     }
     fn confirm_depth(&mut self) {
+        if !self.trusted() {
+            self.floors.clear();
+            return;
+        }
         if self.floors.is_empty() || self.b[0].cursor != self.b[1].cursor {
             return;
         }
@@ -187,10 +207,15 @@ impl Pair {
             }
         }
     }
+    fn trusted(&self) -> bool {
+        self.quarantine == [false; 2] && (0..2).all(|i| self.b[i].ms >= self.high_ms[i])
+    }
     pub fn fresh(&self, now: i64, age: i64) -> bool {
-        self.b
-            .iter()
-            .all(|b| b.ready && b.cursor.is_some() && (0..=age).contains(&(now - b.ms)))
+        self.trusted()
+            && self
+                .b
+                .iter()
+                .all(|b| b.ready && b.cursor.is_some() && (0..=age).contains(&(now - b.ms)))
             && self.b[0].cursor == self.b[1].cursor
     }
     pub fn valid(&self, now: i64, age: i64) -> Result<()> {
@@ -223,6 +248,28 @@ impl Pair {
         let ms = i64::try_from(f.timestamp.val()?)?;
         let asset = f.asset_id.as_deref().unwrap_or("");
         match f.event_type.as_str() {
+            "tick_size_change" => {
+                self.idx(asset)?;
+                let tick = f.new_tick_size.context("missing new tick")?;
+                if tick == self.m.tick {
+                    return Ok(None);
+                }
+                ensure!(
+                    f.old_tick_size == Some(self.m.tick),
+                    "unexpected tick transition"
+                );
+                let mut m = self.m.clone();
+                m.tick = tick;
+                m.validate()?;
+                self.m = m;
+                self.tick_changes += 1;
+                self.resubscribe = true;
+                self.b = Default::default();
+                self.advanced = [false; 2];
+                self.quarantine = [true; 2];
+                self.floors.clear();
+                self.dirty = true;
+            }
             "book" => {
                 let i = self.idx(asset)?;
                 let pos = cursor(f.epoch, f.seq)?;
@@ -234,10 +281,6 @@ impl Pair {
                         return Ok(None);
                     }
                 }
-                ensure!(
-                    ms >= old.ms && (!old.ready || pos.is_some()),
-                    "regressed book"
-                );
                 let mut next = Book {
                     ready: true,
                     ms,
@@ -255,15 +298,28 @@ impl Pair {
                         next.set(buy, l.price, l.size);
                     }
                 }
-                if old.ready && old.cursor == next.cursor {
-                    ensure!(
-                        old.bids == next.bids && old.asks == next.asks,
-                        "conflicting snapshot"
-                    );
-                    if old.ms == next.ms {
-                        self.duplicates += 1;
-                        return Ok(None);
-                    }
+                // NEX book is a complete replacement even at equal seq. A correction
+                // invalidates both legs until each has a new sequenced update.
+                let same = old.ready && old.cursor == next.cursor;
+                if same && old.bids == next.bids && old.asks == next.asks && ms == old.ms {
+                    self.duplicates += 1;
+                    return Ok(None);
+                }
+                if same && next.cursor.is_some() && (old.bids != next.bids || old.asks != next.asks)
+                {
+                    self.conflicts += 1;
+                    self.quarantine = [true; 2];
+                    self.floors.clear();
+                    self.advanced = [false; 2];
+                } else if !same && next.cursor.is_some() && old.cursor.is_some() {
+                    self.quarantine[i] = false;
+                }
+                if ms < old.ms {
+                    self.regressions += 1;
+                }
+                self.high_ms[i] = self.high_ms[i].max(ms);
+                if next.cursor.is_none() {
+                    self.floors.clear();
                 }
                 if !self.spent.is_empty() && old.cursor != next.cursor {
                     if let (Some((_, prev)), Some((_, n))) = (&old.cursor, &next.cursor)
@@ -293,6 +349,10 @@ impl Pair {
                 for c in f.price_changes.context("missing changes")? {
                     let i = self.idx(&c.asset_id)?;
                     let b = &mut self.b[i];
+                    if !b.ready && self.quarantine[i] {
+                        self.skipped += 1;
+                        continue;
+                    }
                     ensure!(b.ready, "snapshot required");
                     let (e, n) = cursor(c.epoch, c.seq)?.context("missing NEX cursor")?;
                     if let Some((epoch, k)) = &b.cursor {
@@ -303,7 +363,14 @@ impl Pair {
                         }
                         ensure!(k.checked_add(1) == Some(n), "sequence gap");
                     }
-                    ensure!(ms >= b.ms, "time regression");
+                    // Exchange timestamps measure age, not sequence. Never clamp a stale update forward.
+                    if ms < b.ms {
+                        self.regressions += 1;
+                    }
+                    self.high_ms[i] = self.high_ms[i].max(ms);
+                    if b.cursor.is_some() {
+                        self.quarantine[i] = false;
+                    }
                     let buy = match c.side.as_str() {
                         "BUY" => true,
                         "SELL" => false,

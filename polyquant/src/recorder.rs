@@ -276,7 +276,19 @@ async fn stream(
             let ms=ping.elapsed().as_millis().max(1) as i64;
             emit(e,tx,Event::Rtt(ms))?;awaiting_pong=false;
         }},
-        Message::Text(s)=>emit(e,tx,Event::Data(s.to_string()))?,
+        Message::Text(s)=>{
+            let previous=e.metrics.tick_resyncs;
+            emit(e,tx,Event::Data(s.to_string()))?;
+            if previous!=e.metrics.tick_resyncs{
+                for pair in e.books.values_mut().filter(|p|p.resubscribe){
+                    for operation in ["unsubscribe","subscribe"]{
+                        let request=json!({"operation":operation,"assets_ids":pair.m.tokens,"initial_dump":true});
+                        timeout(Duration::from_secs(3),sock.send(Message::Text(request.to_string().into()))).await??;
+                    }
+                    pair.resubscribe=false;
+                }
+            }
+        },
         Message::Close(_)=>bail!("socket closed"),
         Message::Ping(b)=>sock.send(Message::Pong(b)).await?,_=>()
         }

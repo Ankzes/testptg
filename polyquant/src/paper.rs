@@ -272,6 +272,12 @@ impl Engine {
                         .books
                         .get_mut(&f.market)
                         .context("unsubscribed market")?;
+                    let before = (
+                        pair.conflicts,
+                        pair.regressions,
+                        pair.tick_changes,
+                        pair.skipped,
+                    );
                     let dup = pair.duplicates;
                     let baseline = (pair.snapshots, pair.updates);
                     if let Some(tr) = pair.apply(f)?
@@ -285,6 +291,20 @@ impl Engine {
                             trade: tr,
                             same_ms_seq,
                         })
+                    }
+                    self.metrics.corrected_snapshots += pair.conflicts - before.0;
+                    self.metrics.time_regressions += pair.regressions - before.1;
+                    self.metrics.tick_resyncs += pair.tick_changes - before.2;
+                    self.metrics.resync_skipped += pair.skipped - before.3;
+                    if (pair.conflicts, pair.regressions, pair.tick_changes)
+                        != (before.0, before.1, before.2)
+                    {
+                        self.windows.remove(&pair.m.id);
+                        trades.retain(|t| t.market != pair.m.id);
+                        ensure!(
+                            !self.cycle.as_ref().is_some_and(|x| x.id == pair.m.id),
+                            "active cycle feed reset"
+                        );
                     }
                     self.metrics.duplicates += pair.duplicates - dup;
                     self.metrics.snapshots += pair.snapshots - baseline.0;
