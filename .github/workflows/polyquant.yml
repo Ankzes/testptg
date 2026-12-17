@@ -43,6 +43,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - name: Public CLOB and WebSocket smoke
+        id: smoke
         if: github.event_name != 'pull_request'
         continue-on-error: ${{ github.event_name != 'workflow_dispatch' }}
         run: cargo run --locked -- smoke --seconds 90
+      - name: Report network outcome independently of Rust checks
+        if: always() && github.event_name != 'pull_request'
+        run: |
+          echo "Public CLOB / NEX smoke — ${{ steps.smoke.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.smoke.outcome }}" != success ]; then
+            echo "::warning::Public integration was not verified"
+          fi

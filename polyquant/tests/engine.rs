@@ -567,3 +567,48 @@ fn unknown_delay_is_recordable_not_executable() {
         }
     }
 }
+
+#[test]
+fn smoke_needs_two_mirrored_successors_after_cached_books() {
+    let mut t = ticks();
+    let Event::Data(raw) = &mut t[1].event else {
+        unreachable!()
+    };
+    let mut books: serde_json::Value = serde_json::from_str(raw).unwrap();
+    for b in books.as_array_mut().unwrap() {
+        b.as_object_mut().unwrap().remove("seq");
+        b.as_object_mut().unwrap().remove("epoch");
+    }
+    *raw = books.to_string();
+    let mut e = engine(0, Mode::A);
+    for item in &t[..2] {
+        e.apply(item).unwrap();
+    }
+    let p = pair();
+    let mut change: serde_json::Value = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../fixtures/public-49986475246.json"
+    ))
+    .unwrap()["delta"]
+        .take();
+    change["market"] = json!(p.m.id);
+    for i in [0, 1] {
+        let v = &mut change["price_changes"][i];
+        v["asset_id"] = json!(p.m.tokens[i]);
+        v["price"] = json!(if i == 0 { "0.48" } else { "0.52" });
+    }
+    for (j, seq) in [92249, 92249, 92250].into_iter().enumerate() {
+        for i in [0, 1] {
+            change["price_changes"][i]["seq"] = json!(seq);
+        }
+        change["timestamp"] = json!(T + 20);
+        e.apply(&Tick {
+            ms: T + 21,
+            event: Event::Data(change.to_string()),
+        })
+        .unwrap();
+        assert_eq!(e.metrics.sequence_verified, u64::from(j == 2));
+    }
+    assert_eq!(e.metrics.snapshots, 2);
+    assert_eq!(e.metrics.updates, 4);
+    assert_eq!(e.metrics.duplicates, 2);
+}

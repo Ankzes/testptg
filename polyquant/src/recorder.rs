@@ -177,21 +177,31 @@ pub async fn smoke(c: Config, seconds: u64) -> Result<Value> {
     let (tx, mut rx) = mpsc::channel(256);
     let drain = async { while rx.recv().await.is_some() {} };
     let scanner = Scanner::new()?;
-    let run = async {
-        let markets = scanner.discover_config(&engine.c).await?;
-        stream(
-            crate::endpoints::WS,
-            markets,
-            &mut engine,
-            &tx,
-            &scanner,
-            true,
-        )
-        .await?;
-        ensure!(engine.metrics.synced > 0, "no verified synchronized book");
-        Ok::<_, anyhow::Error>(engine.report(1))
+    let result = {
+        let run = async {
+            let markets = scanner.discover_config(&engine.c).await?;
+            stream(
+                crate::endpoints::WS,
+                markets,
+                &mut engine,
+                &tx,
+                &scanner,
+                true,
+            )
+            .await?;
+            ensure!(
+                engine.metrics.sequence_verified > 0,
+                "no continuous mirrored NEX updates"
+            );
+            Ok::<_, anyhow::Error>(engine.report(1))
+        };
+        tokio::select! {r=timeout(Duration::from_secs(seconds),run)=>r.context("smoke timeout without valid mirror").and_then(|v|v),_=drain=>bail!("smoke stopped")}
     };
-    tokio::select! {r=timeout(Duration::from_secs(seconds),run)=>r.context("smoke timeout without valid mirror")?,_=drain=>bail!("smoke stopped")}
+    if result.is_err() {
+        let m = &engine.metrics;
+        tracing::error!(packets=m.packets,snapshots=m.snapshots,updates=m.updates,synced=m.synced,valid_markets=m.covered,disconnects=m.disconnects,reject=?m.reject, "smoke incomplete");
+    }
+    result
 }
 async fn stream(
     url: &str,
@@ -289,7 +299,7 @@ async fn stream(
         }
         }
         }
-        if smoke && e.metrics.synced > 0 {
+        if smoke && e.metrics.sequence_verified > 0 {
             return Ok(None);
         }
     }

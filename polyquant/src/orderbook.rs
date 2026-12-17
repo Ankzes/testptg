@@ -61,6 +61,9 @@ pub struct Pair {
     floors: Floors,
     pub dirty: bool,
     pub duplicates: u64,
+    pub snapshots: u64,
+    pub updates: u64,
+    pub advanced: [bool; 2],
 }
 #[derive(Debug, Clone)]
 pub struct Trade {
@@ -151,6 +154,9 @@ impl Pair {
             floors: Default::default(),
             dirty: false,
             duplicates: 0,
+            snapshots: 0,
+            updates: 0,
+            advanced: [false; 2],
         }
     }
     pub fn liquidity_key(i: usize, buy: bool, p: D) -> (usize, D) {
@@ -277,6 +283,8 @@ impl Pair {
                         self.floors.clear();
                     }
                 }
+                self.snapshots += 1;
+                self.advanced[i] = false;
                 self.b[i] = next;
                 self.confirm_depth();
                 self.dirty = true;
@@ -308,6 +316,8 @@ impl Pair {
                             observe(&mut self.floors, key, i, n, displayed(b, i, key), c.size);
                         }
                     }
+                    self.advanced[i] = b.cursor.is_some();
+                    self.updates += 1;
                     b.set(buy, c.price, c.size);
                     b.cursor = Some((e, n));
                     b.ms = ms;

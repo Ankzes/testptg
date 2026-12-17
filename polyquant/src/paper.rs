@@ -196,6 +196,15 @@ impl Engine {
                 let mut ids = HashSet::new();
                 for m in markets {
                     m.validate()?;
+                    if m.execution_delay(&self.c).is_some() {
+                        self.metrics.eligible_subscriptions += 1;
+                    }
+                    if m.delay.is_none() {
+                        self.metrics.unknown_delay += 1;
+                    }
+                    if m.metadata_conflict {
+                        self.metrics.metadata_conflicts += 1;
+                    }
                     if let Some(x) = &self.cycle
                         && x.id == m.id
                     {
@@ -264,6 +273,7 @@ impl Engine {
                         .get_mut(&f.market)
                         .context("unsubscribed market")?;
                     let dup = pair.duplicates;
+                    let baseline = (pair.snapshots, pair.updates);
                     if let Some(tr) = pair.apply(f)?
                         && pair.valid(ms, self.c.max_age_ms).is_ok()
                     {
@@ -277,6 +287,8 @@ impl Engine {
                         })
                     }
                     self.metrics.duplicates += pair.duplicates - dup;
+                    self.metrics.snapshots += pair.snapshots - baseline.0;
+                    self.metrics.updates += pair.updates - baseline.1;
                 }
             }
         }
@@ -312,6 +324,9 @@ impl Engine {
                 self.metrics.covered += 1;
             }
             self.metrics.synced += 1;
+            if p.advanced == [true, true] {
+                self.metrics.sequence_verified += 1;
+            }
             if !self.metrics.marks.is_empty() {
                 self.metrics.mark(p, ms)
             }
@@ -796,7 +811,7 @@ impl Engine {
             *by_market.entry(&row.market).or_default() += row.pnl;
         }
         let closed = self.cycle.as_ref().map_or(r.cash, |x| x.initial) - self.c.capital;
-        json!({"paper":true,"protocol":self.protocol,"mode":self.mode,"elapsed_ms":self.ms-self.start.unwrap_or(self.ms),"config":self.c,
+        json!({"paper":true,"valid_markets":self.covered.len(),"protocol":self.protocol,"mode":self.mode,"elapsed_ms":self.ms-self.start.unwrap_or(self.ms),"config":self.c,
  "stage":self.stage(),"capital_locked":r.locked,"cash":r.cash,"equity":r.equity,"drawdown":r.dd,
  "realized_closed":closed,"open_pnl":r.equity-self.c.capital-closed,"rebates":m.rebates,"trading_net":r.equity-self.c.capital,
  "inventory":self.cycle.as_ref().map(|x|(&x.id,x.qty)),"halted":r.halt||r.kill||r.streak>=3,"metrics":m,"feed_age_ms":m.latency(),
