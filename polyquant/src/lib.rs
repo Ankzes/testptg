@@ -5,6 +5,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 pub mod endpoints;
 pub mod execution;
+pub mod maker;
 pub mod merge;
 pub mod metrics;
 pub mod oracle;

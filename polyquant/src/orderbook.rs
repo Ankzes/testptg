@@ -133,11 +133,36 @@ fn usable_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())
 }
 pub(crate) struct Print {
+    pub size: D,
     pub buy: bool,
     pub asset: usize,
     pub price: D,
     pub ms: i64,
     pub identified: bool,
+}
+impl Print {
+    pub fn scenario(&self, m: &Market, model: crate::maker::Model) -> Option<Trade> {
+        use crate::maker::Model;
+        if model == Model::Strict
+            || (self.buy && model != Model::DepthScenario)
+            || check(m, self.price, self.size).is_err()
+        {
+            return None;
+        }
+        // Local grouping key only. Treat complementary legs as one possible event.
+        Some(Trade {
+            side: self.asset,
+            p: self.price,
+            q: self.size,
+            ms: self.ms,
+            key: format!(
+                "local:{}:{}:{}",
+                self.asset,
+                self.price.normalize(),
+                self.ms
+            ),
+        })
+    }
 }
 impl Frame {
     // Observe before the strict SELL-only execution filter, never synthesize an ID.
@@ -220,6 +245,7 @@ impl Frame {
         }
         let i = asset?;
         Some(Print {
+            size: self.size?,
             buy,
             asset: if buy { 1 - i } else { i },
             price: if buy {

@@ -221,3 +221,98 @@ fn cli_read_only_does_not_append_experiment() {
     drop(db);
     std::fs::remove_file(path).unwrap();
 }
+
+use polyquant::maker::Model;
+
+fn simulation(model: Model) -> Engine {
+    let mut e = Engine::maker_replay(
+        toml::from_str(include_str!("../config.toml")).unwrap(),
+        model,
+    );
+    for i in 0..3 {
+        e.apply(&tick(i)).unwrap()
+    }
+    e
+}
+fn anon(ms: i64, size: &str, buy: bool) -> Value {
+    let mut print = packet(3);
+    print["transaction_hash"] = json!("");
+    print["size"] = json!(size);
+    print["timestamp"] = json!(T + ms);
+    if buy {
+        print["asset_id"] = packet(4)["asset_id"].clone();
+        print["side"] = json!("BUY");
+        print["price"] = json!("0.52");
+    }
+    print
+}
+fn delta(ms: i64, seq: u64, size: &str) -> Value {
+    let legs:Vec<_>=(0..2).map(|i|json!({"asset_id":packet(3+i)["asset_id"],"price":(["0.48","0.52"][i]),"size":size,"side":(["BUY","SELL"][i]),"epoch":"e","seq":seq})).collect();
+    json!({"event_type":"price_change","market":packet(3)["market"],"timestamp":T+ms,"price_changes":legs})
+}
+#[test]
+fn anonymous_is_opt_in_and_collapses_mirrors_and_repeats() {
+    for model in [
+        Model::Strict,
+        Model::AnonymousConservative,
+        Model::DepthScenario,
+    ] {
+        let mut e = simulation(model);
+        send(
+            &mut e,
+            json!([
+                anon(200, "10", true),
+                anon(200, "10", false),
+                anon(200, "10.0", false)
+            ]),
+        );
+        assert_eq!(e.metrics.fills, 0);
+        let expected = if model == Model::AnonymousConservative {
+            dec!(10)
+        } else {
+            dec!(0)
+        };
+        assert_eq!(e.metrics.maker.matched_volume, expected);
+        send(&mut e, anon(205, "7", false));
+        assert_eq!(
+            e.metrics.fills,
+            u64::from(model == Model::AnonymousConservative)
+        );
+        assert_eq!(e.report(1)["maker_comparison"]["confirmed_fills"], false);
+    }
+}
+#[test]
+fn depth_requires_print_and_consecutive_mirrored_loss_and_caps_quantity() {
+    let mut e = simulation(Model::DepthScenario);
+    send(&mut e, delta(200, 2, "2"));
+    assert_eq!(e.metrics.maker.queue_depleted, dec!(0));
+    send(&mut e, anon(201, "80", false));
+    assert_eq!(e.metrics.maker.queue_depleted, dec!(0));
+    send(&mut e, delta(300, 3, "22"));
+    send(&mut e, delta(400, 4, "5"));
+    send(&mut e, anon(400, "80", true));
+    send(&mut e, anon(400, "80", false));
+    assert_eq!(e.metrics.maker.matched_volume, dec!(17));
+    assert_eq!(e.metrics.maker.queue_depleted, dec!(15));
+    assert_eq!(e.metrics.maker.fill_volume, dec!(1));
+    assert_eq!(e.metrics.fills, 1);
+}
+#[test]
+fn scenarios_cannot_replay_pre_disconnect_print() {
+    for model in [Model::AnonymousConservative, Model::DepthScenario] {
+        let mut e = simulation(model);
+        e.apply(&Tick {
+            ms: T + 180,
+            event: Event::Down,
+        })
+        .unwrap();
+        for i in 0..2 {
+            let mut item = tick(i);
+            item.ms = T + 190;
+            e.apply(&item).unwrap();
+        }
+        send(&mut e, anon(170, "100", false));
+        assert_eq!(e.metrics.fills, 0);
+        assert_eq!(e.metrics.maker.queue_depleted, dec!(0));
+    }
+}

@@ -1,6 +1,7 @@
 use crate::{
     Config, D, Market,
     execution::{self, Stage, walk},
+    maker::{Depth, Model},
     merge::Pending,
     metrics::Metrics,
     orderbook::{Pair, Trade, parse},
@@ -66,6 +67,7 @@ struct Cycle {
     initial: D,
     qty: [D; 2],
     queue: [D; 2],
+    depth: Depth,
     merge: Option<Pending>,
     seen: HashSet<String>,
 }
@@ -108,6 +110,7 @@ pub struct Engine {
     protocol: Option<String>,
     last_rtt: Option<(i64, i64)>,
     pub diagnostic: bool,
+    model: Model,
 }
 impl Engine {
     pub fn new(c: Config, mode: Mode, signals: Vec<Signal>) -> Self {
@@ -130,6 +133,13 @@ impl Engine {
             protocol: None,
             last_rtt: None,
             diagnostic: false,
+            model: Model::Strict,
+        }
+    }
+    pub fn maker_replay(c: Config, model: Model) -> Self {
+        Self {
+            model,
+            ..Self::new(c, Mode::B, vec![])
         }
     }
     pub fn stage(&self) -> Option<Stage> {
@@ -273,8 +283,14 @@ impl Engine {
                         .books
                         .get_mut(&f.market)
                         .context("unsubscribed market")?;
+                    let mut scenario = None;
                     if let Some(t) = f.observe(pair, ms, self.c.max_age_ms, &mut self.metrics.maker)
                     {
+                        if self.model != Model::Strict
+                            && self.cycle.as_ref().is_some_and(|x| x.id == f.market)
+                        {
+                            scenario = t.scenario(&pair.m, self.model);
+                        }
                         // Frame-time screen only. BUY mirrors cannot prove a SELL at our bid.
                         let reason = match self.cycle.as_ref() {
                             _ if self
@@ -327,7 +343,8 @@ impl Engine {
                     );
                     let dup = pair.duplicates;
                     let baseline = (pair.snapshots, pair.updates);
-                    if let Some(tr) = pair.apply(f)?
+                    let strict = pair.apply(f)?;
+                    if let Some(tr) = strict.or(scenario)
                         && pair.valid(ms, self.c.max_age_ms).is_ok()
                     {
                         let b = &pair.b[tr.side];
@@ -534,6 +551,7 @@ impl Engine {
                 initial: self.risk.cash,
                 qty: [D::ZERO; 2],
                 queue,
+                depth: Depth::default(),
                 merge: None,
                 seen: HashSet::new(),
             });
@@ -645,6 +663,9 @@ impl Engine {
                 r.mark(ms, D::ZERO);
                 return Ok(());
             }
+            if self.model == Model::DepthScenario {
+                x.depth.update(p, x.plan.limit);
+            }
             for ObservedTrade {
                 market: id,
                 trade: t,
@@ -682,18 +703,40 @@ impl Engine {
                     m.maker.outcome(reason);
                     continue;
                 }
+                // Identified trades keep the strict ID check too. An anonymous
+                // copy arriving elsewhere in the same ms cannot add volume.
+                if self.model != Model::Strict
+                    && !t.key.starts_with("local:")
+                    && !x
+                        .seen
+                        .insert(format!("local:{}:{}:{}", t.side, t.p.normalize(), t.ms))
+                {
+                    m.maker.outcome("ambiguous_group");
+                    continue;
+                }
                 if !x.seen.insert(t.key.clone()) {
                     m.maker.outcome("duplicate");
                     m.duplicates += 1;
                     continue;
                 }
                 let i = t.side;
-                let ahead = t.q.min(x.queue[i]);
+                let volume = if self.model == Model::DepthScenario {
+                    let q = x.depth.take(i, t.ms, t.q);
+                    if q.is_zero() {
+                        m.maker.outcome("no_paired_depth_drop");
+                        continue;
+                    }
+                    q
+                } else {
+                    t.q
+                };
+                let ahead = volume.min(x.queue[i]);
                 x.queue[i] -= ahead;
-                m.maker.matched_volume += t.q;
+                m.maker.matched_volume += volume;
                 m.maker.queue_depleted += ahead;
-                let q =
-                    execution::lots(((t.q - ahead) * c.liquidity).min(x.plan.size[i] - x.qty[i]));
+                let q = execution::lots(
+                    ((volume - ahead) * c.liquidity).min(x.plan.size[i] - x.qty[i]),
+                );
                 if q > D::ZERO {
                     m.maker.outcome("fill");
                     m.maker.fill_volume += q;
@@ -703,6 +746,9 @@ impl Engine {
                     x.last_fill[i] = x.last_fill[i].max(t.ms);
                     x.ledger[i] += q;
                     m.maker_volume += q * t.p;
+                    if x.first.is_none() {
+                        m.maker.filled_cycles += 1;
+                    }
                     x.first.get_or_insert(ms);
                     m.entry(p, i, t.p, ms);
                     x.stage = if x.qty == x.plan.size {
@@ -710,7 +756,7 @@ impl Engine {
                     } else {
                         Stage::Partial
                     };
-                } else if ahead == t.q {
+                } else if ahead == volume {
                     m.maker.outcome("queue_ahead");
                 } else if x.qty[i] == x.plan.size[i] {
                     m.maker.outcome("leg_full");
@@ -926,11 +972,20 @@ impl Engine {
             *by_market.entry(&row.market).or_default() += row.pnl;
         }
         let closed = self.cycle.as_ref().map_or(r.cash, |x| x.initial) - self.c.capital;
-        json!({"paper":true,"valid_markets":self.covered.len(),"protocol":self.protocol,"mode":self.mode,"elapsed_ms":self.ms-self.start.unwrap_or(self.ms),"config":self.c,
+        let markouts: [Option<D>; 5] =
+            std::array::from_fn(|i| m.markout_sum[i].checked_div(D::from(m.markout_n[i])));
+        let comparison = json!({"model":self.model,"assumption":self.model.assumption(),"confirmed_fills":false,
+          "reliability":if self.model!=Model::Strict{"scenario_only"}else if m.maker.sell==m.maker.sell_missing_id{"no_identifiable_sell"}else{"identified_print_simulation"},
+          "submitted":m.submitted,"fills":m.fills,"filled_cycles":m.maker.filled_cycles,
+          "fill_ratio":D::from(m.maker.filled_cycles).checked_div(D::from(m.submitted)),
+          "matched_volume":m.maker.matched_volume,"fill_volume":m.maker.fill_volume,"merged":m.merged,"unwinds":m.unwinds,
+          "fees":m.fees,"merge_cost":m.merge_cost,"overhead":m.overhead,"trading_net":r.equity-self.c.capital,
+          "drawdown":r.dd,"censored":m.censored,"markout_mean":markouts,"markout_n":m.markout_n,"open":self.cycle.is_some()});
+        json!({"maker_comparison":if self.mode==Mode::B{Some(comparison)}else{None},"paper":true,"valid_markets":self.covered.len(),"protocol":self.protocol,"mode":self.mode,"elapsed_ms":self.ms-self.start.unwrap_or(self.ms),"config":self.c,
  "stage":self.stage(),"capital_locked":r.locked,"cash":r.cash,"equity":r.equity,"drawdown":r.dd,
  "realized_closed":closed,"open_pnl":r.equity-self.c.capital-closed,"rebates":m.rebates,"trading_net":r.equity-self.c.capital,
  "inventory":self.cycle.as_ref().map(|x|(&x.id,x.qty)),"halted":r.halt||r.kill||r.streak>=3,"metrics":m,"feed_age_ms":m.latency(),
  "closed_market_pnl":by_market,"cycles":m.rows.len() as u64+m.omitted_cycles,"fill_cycles_per_submission":if m.submitted>0{Some(m.rows.len() as f64/m.submitted as f64)}else{None},
- "net_per_entry_fill":closed.checked_div(D::from(m.fills)),"lock_ms_open":self.cycle.as_ref().map(|x| self.ms-x.start),"statistics":if m.omitted_cycles>0||m.censored>0||self.cycle.is_some(){json!({"inference":null,"reason":"incomplete or censored sample"})}else{summarize(&m.rows,trials)},"live":"NO-GO"})
+ "net_per_entry_fill":closed.checked_div(D::from(m.fills)),"lock_ms_open":self.cycle.as_ref().map(|x| self.ms-x.start),"statistics":if self.model!=Model::Strict{json!({"inference":null,"reason":"scenario only"})}else if m.omitted_cycles>0||m.censored>0||self.cycle.is_some(){json!({"inference":null,"reason":"incomplete or censored sample"})}else{summarize(&m.rows,trials)},"live":"NO-GO"})
     }
 }

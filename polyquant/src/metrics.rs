@@ -132,6 +132,7 @@ impl Metrics {
 
 #[derive(Default, Serialize)]
 pub struct Maker {
+    pub filled_cycles: u64,
     pub raw_trades: u64,
     pub buy: u64,
     pub sell: u64,

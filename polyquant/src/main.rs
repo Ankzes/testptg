@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
-use polyquant::{Config, paper::Engine, recorder, research, scanner::Scanner, strategy::Mode};
+use polyquant::{
+    Config, maker::Model, paper::Engine, recorder, research, scanner::Scanner, strategy::Mode,
+};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -44,6 +46,8 @@ enum Command {
     Replay {
         #[arg(long)]
         read_only: bool,
+        #[arg(long, value_enum, default_value = "strict")]
+        model: Model,
     },
     Backtest {
         #[arg(long)]
@@ -139,6 +143,15 @@ async fn main() -> Result<()> {
         }
         Command::Benchmark { iterations } => benchmark(c, iterations)?,
         Command::Replay { .. } | Command::Backtest { .. } => {
+            let model = if let Command::Replay { model, read_only } = cmd {
+                ensure!(
+                    model == Model::Strict || (args.strategy == Mode::B && read_only),
+                    "execution scenarios require replay --read-only --strategy b"
+                );
+                model
+            } else {
+                Model::Strict
+            };
             let modes = if matches!(cmd, Command::Backtest { all: true }) {
                 if args.oracle.is_some() {
                     vec![Mode::A, Mode::B, Mode::C]
@@ -171,12 +184,22 @@ async fn main() -> Result<()> {
                         mode,
                         signals.clone(),
                     );
-                    if matches!(cmd, Command::Replay { read_only: true }) {
+                    if matches!(
+                        cmd,
+                        Command::Replay {
+                            read_only: true,
+                            ..
+                        }
+                    ) {
                         let db = rusqlite::Connection::open_with_flags(
                             &args.db,
                             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
                         )?;
-                        let mut e = e;
+                        let mut e = if model != Model::Strict {
+                            Engine::maker_replay(e.c, model)
+                        } else {
+                            e
+                        };
                         let batches = recorder::read(&db, &mut e)?;
                         ensure!(batches > 0 && e.metrics.packets > 0, "empty recording");
                         let mut report = e.report(trials);
