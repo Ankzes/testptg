@@ -11,11 +11,29 @@ defaults:
   run:
     working-directory: polyquant
 jobs:
+  samples:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: node scripts/probe.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-market-samples
+          path: polyquant/public-samples/
+          retention-days: 5
   checks:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy

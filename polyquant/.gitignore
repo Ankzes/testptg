@@ -10,3 +10,4 @@ STOP
 *.key
 *wallet*.json
 /runs/
+/public-samples/
