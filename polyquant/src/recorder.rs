@@ -151,11 +151,21 @@ pub fn import(path: &Path, source: &Path, c: Config) -> Result<Value> {
     tx.commit()?;
     Ok(e.report(1))
 }
+const QUEUE: usize = 8192;
+const BATCH: usize = 512;
 type Tx = mpsc::Sender<Tick>;
 fn emit(e: &mut Engine, tx: &Tx, event: Event) -> Result<()> {
-    let permit = tx
-        .try_reserve()
-        .map_err(|_| anyhow::anyhow!("recorder overloaded or closed"))?;
+    let permit = match tx.try_reserve() {
+        Ok(p) => p,
+        Err(err) => {
+            e.metrics.dropped_events += 1;
+            match err {
+                mpsc::error::TrySendError::Full(_) => bail!("recorder queue full"),
+                mpsc::error::TrySendError::Closed(_) => bail!("recorder writer closed"),
+            }
+        }
+    };
+    e.metrics.queue_peak = e.metrics.queue_peak.max(tx.max_capacity() - tx.capacity());
     let t = Tick { ms: now(), event };
     if let Err(err) = e.apply(&t) {
         if let Event::Data(mut raw) = t.event {
@@ -348,6 +358,26 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
         }
         down(e, tx).await?;
         if let Err(err) = result {
+            let reason = err.to_string();
+            let key = [
+                "conflicting snapshot",
+                "time regression",
+                "regressed book",
+                "resubscribe on tick_size_change",
+                "sequence gap",
+                "epoch changed",
+                "recorder queue full",
+                "socket closed",
+                "ws closed",
+                "heartbeat timeout",
+                "missing PONG",
+                "snapshot required",
+                "bad epoch/seq",
+            ]
+            .into_iter()
+            .find(|k| reason.starts_with(k))
+            .unwrap_or("other");
+            *e.metrics.reconnect_reasons.entry(key.into()).or_default() += 1;
             warn!(reason=%err,backoff=pause,"stream unavailable");
             if e.metrics.synced > before {
                 pause = 1
@@ -371,19 +401,35 @@ async fn down(e: &mut Engine, tx: &Tx) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, serde::Serialize)]
+struct WriterStats {
+    events: u64,
+    batches: u64,
+    max_batch: usize,
+    sql_max_us: u128,
+    sql_total_us: u128,
+    flush_max_us: u128,
+    rotation_max_us: u128,
+    rotations: u64,
+    events_per_second: f64,
+}
 fn write_queue(
     db: &Connection,
     path: &Path,
     rx: &mut mpsc::Receiver<Tick>,
     limit: u64,
-) -> Result<()> {
-    let mut batch = Vec::with_capacity(64);
+) -> Result<WriterStats> {
+    let mut stats = WriterStats::default();
+    let start = Instant::now();
+    let mut encoder = zstd::bulk::Compressor::new(1)?;
+    let mut raw = Vec::new();
+    let mut batch = Vec::with_capacity(BATCH);
     let mut last_check = std::time::Instant::now();
     let mut incoming = 0usize;
     while let Some(t) = rx.blocking_recv() {
         let mut current = Some(t);
         let mut payload = 0usize;
-        if rx.is_empty() {
+        if rx.len() < 32 {
             std::thread::sleep(Duration::from_millis(12));
         }
         while let Some(t) = current {
@@ -396,7 +442,7 @@ fn write_queue(
                 _ => 128,
             };
             batch.push(t);
-            if batch.len() >= 64 || payload >= 4 << 20 {
+            if batch.len() >= BATCH || payload >= 4 << 20 {
                 break;
             }
             current = rx.try_recv().ok();
@@ -407,15 +453,36 @@ fn write_queue(
             incoming = 0;
             last_check = std::time::Instant::now();
         }
-        append(db, &batch)?;
-        crate::rotation::rotate(db, limit)?;
+        let flush = Instant::now();
+        raw.clear();
+        serde_json::to_writer(&mut raw, &batch)?;
+        ensure!(raw.len() <= 64 << 20, "oversized batch");
+        let blob = encoder.compress(&raw)?;
+        let sql = Instant::now();
+        db.prepare_cached("INSERT INTO tape(n,batch) VALUES(?,?)")?
+            .execute(params![batch.len() as i64, blob])?;
+        let us = sql.elapsed().as_micros();
+        stats.sql_total_us += us;
+        stats.sql_max_us = stats.sql_max_us.max(us);
+        let rotation = Instant::now();
+        // Keep synchronous archive copies short even on large configured limits.
+        if crate::rotation::rotate(db, limit.min(16))? {
+            let us = rotation.elapsed().as_micros();
+            stats.rotations += 1;
+            stats.rotation_max_us = stats.rotation_max_us.max(us);
+        }
+        stats.flush_max_us = stats.flush_max_us.max(flush.elapsed().as_micros());
+        stats.events += batch.len() as u64;
+        stats.batches += 1;
+        stats.max_batch = stats.max_batch.max(batch.len());
         batch.clear();
     }
-    Ok(())
+    stats.events_per_second = stats.events as f64 / start.elapsed().as_secs_f64().max(0.001);
+    Ok(stats)
 }
 
 pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
-    let (tx, mut rx) = mpsc::channel::<Tick>(1024);
+    let (tx, mut rx) = mpsc::channel::<Tick>(QUEUE);
     let limit = e.c.rotate_mib;
     let (db, mut e, lease, path) = tokio::task::spawn_blocking(move || -> Result<_> {
         let tag = json!({"mode":e.mode,"record":e.diagnostic,"cfg":e.c}).to_string();
@@ -438,7 +505,7 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
         Ok((db, e, lease, path))
     })
     .await??;
-    let writer = tokio::task::spawn_blocking(move || -> Result<()> {
+    let writer = tokio::task::spawn_blocking(move || -> Result<WriterStats> {
         let _lease = lease;
         write_queue(&db, &path, &mut rx, limit)
     });
@@ -452,15 +519,90 @@ pub async fn run(path: PathBuf, mut e: Engine, seconds: u64) -> Result<Value> {
     };
     let down = down(&mut e, &tx).await;
     drop(tx);
-    writer.await??;
+    let stats = writer.await??;
     result?;
     down?;
     ensure!(e.metrics.packets > 0, "no public data received");
-    Ok(e.report(1))
+    let mut report = e.report(1);
+    report["writer"] = json!(stats);
+    report["queue_capacity"] = json!(QUEUE);
+    report["queue_peak_pct"] = json!(100.0 * e.metrics.queue_peak as f64 / QUEUE as f64);
+    report["coverage_pct"] =
+        json!(100.0 * e.metrics.covered as f64 / e.metrics.subscriptions.max(1) as f64);
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "paced SQLite FULL writer load, run explicitly"]
+    fn recorder_load() -> Result<()> {
+        for rate in [2500u64, 5000, 10000] {
+            let path = std::env::temp_dir().join(format!(
+                "polyquant-{}-{rate}-{}",
+                std::process::id(),
+                now()
+            ));
+            std::fs::create_dir(&path)?;
+            let file = path.join("test.sqlite");
+            let db = create(&file, "load")?;
+            let (tx, mut rx) = mpsc::channel(QUEUE);
+            let worker = std::thread::spawn(move || {
+                let stats = write_queue(&db, &file, &mut rx, 1)?;
+                Ok::<_, anyhow::Error>((db, stats))
+            });
+            let start = Instant::now();
+            let mut max = 0;
+            let mut stalls = 0;
+            let mut n = 0;
+            // Pacing in 10ms buckets, with a 200ms burst at 3x.
+            for bucket in 0..400 {
+                for _ in 0..rate / 100 * if (180..200).contains(&bucket) { 3 } else { 1 } {
+                    let raw = (0..16)
+                        .map(|k| {
+                            format!(
+                                "{:016x}",
+                                (n * 16 + k as u64).wrapping_mul(11400714819323198485u64)
+                            )
+                        })
+                        .collect::<String>();
+                    let t = Tick {
+                        ms: n as i64,
+                        event: Event::Data(format!(
+                            r#"{{"seq":{n},"hash":"{raw}","padding":"{}"}}"#,
+                            "x".repeat(530)
+                        )),
+                    };
+                    if let Err(err) = tx.try_send(t) {
+                        stalls += 1;
+                        tx.blocking_send(err.into_inner()).unwrap();
+                    }
+                    max = max.max(tx.max_capacity() - tx.capacity());
+                    n += 1;
+                }
+                std::thread::sleep(
+                    Duration::from_millis((bucket + 1) * 10).saturating_sub(start.elapsed()),
+                );
+            }
+            drop(tx);
+            let (db, stats) = worker.join().unwrap()?;
+            eprintln!(
+                "rate={rate} n={n} stalls={stalls} peak={max} elapsed={:?} stats={stats:?}",
+                start.elapsed()
+            );
+            let mut expected = 0;
+            for_each(&db, |t| {
+                ensure!(t.ms == expected);
+                expected += 1;
+                Ok(())
+            })?;
+            assert_eq!(expected, n as i64);
+            drop(db);
+            std::fs::remove_dir_all(path)?;
+            assert_eq!(stalls, 0);
+        }
+        Ok(())
+    }
     use super::*;
     #[tokio::test]
     async fn backpressure_preserves_disconnect_order() -> Result<()> {
@@ -473,6 +615,7 @@ mod tests {
         emit(&mut e, &tx, Event::Beat)?;
         assert!(emit(&mut e, &tx, Event::Kill).is_err());
         assert!(!e.risk.kill);
+        assert_eq!(e.metrics.dropped_events, 1);
         let (sent, first) = tokio::join!(down(&mut e, &tx), rx.recv());
         sent?;
         assert!(matches!(first.unwrap().event, Event::Beat));

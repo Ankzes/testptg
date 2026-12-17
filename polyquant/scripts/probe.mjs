@@ -48,6 +48,7 @@ for(const k of ['version','time'])log(k,await get(k,CLOB+'/'+k));
 const tasks=[capture('wss://ws-live-data.polymarket.com',{action:'subscribe',subscriptions:[{topic:'crypto_prices_chainlink',type:'*',filters:JSON.stringify({symbol:'btc/usd'})}]},'rtds')];
 for(const page of ['nex','nex/market-feed-sequencing','trading/fees','api-reference/markets/get-clob-market-info']){
   tasks.push(get(page.split('/').pop(),docs+'/'+page+'.md',false).then(s=>{
+    if(s&&page.endsWith("sequencing"))log("NEX rules",s.split("\n").filter(l=>/snapshot|cursor|book|seq|timestamp|resync|duplicate|gap|older/i.test(l)).slice(-45));
     if(s)log(page,s.split('\n').filter(l=>/delay|taker|itode|secondsDelay|\bsd\b|\bms\b|rounding|decimals|collateral|fee.*shares|epoch/i.test(l)).slice(0,25));
   }));
 }

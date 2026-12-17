@@ -62,9 +62,9 @@ fn install(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub fn rotate(db: &Connection, limit_mib: u64) -> Result<()> {
+pub fn rotate(db: &Connection, limit_mib: u64) -> Result<bool> {
     if limit_mib == 0 {
-        return Ok(());
+        return Ok(false);
     }
     let threshold = i64::try_from(limit_mib)?
         .checked_mul(1 << 20)
@@ -74,7 +74,7 @@ pub fn rotate(db: &Connection, limit_mib: u64) -> Result<()> {
     }
     let bytes: i64 = db.query_row("SELECT bytes FROM tape_size WHERE id=1", [], |r| r.get(0))?;
     if bytes < threshold {
-        return Ok(());
+        return Ok(false);
     }
 
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -85,7 +85,7 @@ pub fn rotate(db: &Connection, limit_mib: u64) -> Result<()> {
     )?;
     let tail: i64 = tx.query_row("SELECT max(id) FROM tape", [], |r| r.get(0))?;
     if first == tail {
-        return Ok(());
+        return Ok(false);
     }
     ensure!(tail > first, "tape truncated");
     let token: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
@@ -148,7 +148,7 @@ pub fn rotate(db: &Connection, limit_mib: u64) -> Result<()> {
         [tail],
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn archives(db: &Connection, mut f: impl FnMut(&[u8], i64) -> Result<()>) -> Result<usize> {
