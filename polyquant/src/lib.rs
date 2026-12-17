@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 pub use rust_decimal::Decimal as D;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+pub mod endpoints;
 pub mod execution;
 pub mod merge;
 pub mod metrics;

@@ -91,7 +91,7 @@ async fn main() -> Result<()> {
     let args = Cli::parse();
     let cmd = args.cmd.unwrap_or(Command::Paper);
     if matches!(cmd, Command::Live) {
-        let clob = polymarket_client_sdk_v2::clob::Client::default();
+        let clob = polyquant::endpoints::clob()?;
         let geo = match tokio::time::timeout(Duration::from_secs(5), clob.check_geoblock()).await {
             Ok(Ok(g)) if g.blocked => "blocked",
             Ok(Ok(_)) => "IP allowed, eligibility not verified",

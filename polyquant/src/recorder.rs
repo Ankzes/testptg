@@ -19,7 +19,6 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 const VERSION: &str = "nex-epoch-2";
-const WS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 pub fn create(path: &Path, tag: &str) -> Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;
@@ -180,7 +179,15 @@ pub async fn smoke(c: Config, seconds: u64) -> Result<Value> {
     let scanner = Scanner::new()?;
     let run = async {
         let markets = scanner.discover_config(&engine.c).await?;
-        stream(WS, markets, &mut engine, &tx, &scanner, true).await?;
+        stream(
+            crate::endpoints::WS,
+            markets,
+            &mut engine,
+            &tx,
+            &scanner,
+            true,
+        )
+        .await?;
         ensure!(engine.metrics.synced > 0, "no verified synchronized book");
         Ok::<_, anyhow::Error>(engine.report(1))
     };
@@ -321,7 +328,7 @@ async fn feed(e: &mut Engine, tx: &Tx) -> Result<()> {
             None => discover(&scanner, e).await,
         };
         let result = match markets {
-            Ok(list) => stream(WS, list, e, tx, &scanner, false).await,
+            Ok(list) => stream(crate::endpoints::WS, list, e, tx, &scanner, false).await,
             Err(err) => Err(err),
         };
         if let Ok(Some(markets)) = result {

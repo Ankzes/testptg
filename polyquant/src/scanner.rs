@@ -8,7 +8,6 @@ use std::{collections::HashSet, time::Duration};
 use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep_until, timeout};
 use tracing::warn;
-const GAMMA: &str = "https://gamma-api.polymarket.com";
 
 pub struct Scanner {
     gate: Mutex<Instant>,
@@ -30,7 +29,7 @@ impl Scanner {
     pub fn new() -> Result<Self> {
         Ok(Self {
             gate: Mutex::new(Instant::now()),
-            clob: Client::default(),
+            clob: crate::endpoints::clob()?,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()?,
@@ -69,12 +68,19 @@ impl Scanner {
 
     pub async fn discover(&self, limit: usize) -> Result<Vec<Market>> {
         let assets = ["btc", "eth", "sol", "xrp"].map(String::from);
-        self.discover_from(limit, GAMMA, &assets, 3, "first").await
+        self.discover_from(limit, crate::endpoints::GAMMA, &assets, 3, "first")
+            .await
     }
 
     pub async fn discover_config(&self, c: &crate::Config) -> Result<Vec<Market>> {
-        self.discover_from(c.max_markets, GAMMA, &c.assets, c.scan_pages, &c.protocol)
-            .await
+        self.discover_from(
+            c.max_markets,
+            crate::endpoints::GAMMA,
+            &c.assets,
+            c.scan_pages,
+            &c.protocol,
+        )
+        .await
     }
 
     async fn discover_from(
