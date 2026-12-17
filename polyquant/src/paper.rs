@@ -61,6 +61,7 @@ struct Cycle {
     taker_delay: i64,
     expire: i64,
     cancel: Option<i64>,
+    cancel_reason: &'static str,
     first: Option<i64>,
     initial: D,
     qty: [D; 2],
@@ -272,6 +273,52 @@ impl Engine {
                         .books
                         .get_mut(&f.market)
                         .context("unsubscribed market")?;
+                    if let Some(t) = f.observe(pair, ms, self.c.max_age_ms, &mut self.metrics.maker)
+                    {
+                        // Frame-time screen only. BUY mirrors cannot prove a SELL at our bid.
+                        let reason = match self.cycle.as_ref() {
+                            _ if self
+                                .cooldown
+                                .get(&f.market)
+                                .is_some_and(|until| ms <= *until) =>
+                            {
+                                "cooldown"
+                            }
+                            None => "no_order",
+                            Some(x) if x.id != f.market => "wrong_market",
+                            Some(x) if t.ms <= x.due || ms < x.due => "before_activation",
+                            Some(x)
+                                if t.ms >= x.cancel.unwrap_or(i64::MAX).min(x.expire + x.delay) =>
+                            {
+                                "after_cancellation"
+                            }
+                            Some(x)
+                                if !matches!(
+                                    x.stage,
+                                    Stage::Submitted | Stage::Resting | Stage::Partial
+                                ) =>
+                            {
+                                "inactive"
+                            }
+                            Some(x) if x.disabled[t.asset] => "disabled_leg",
+                            Some(x) if x.plan.limit[t.asset] != t.price => "wrong_price",
+                            Some(_) if t.ms < pair.b[t.asset].ms => "older_than_book",
+                            Some(x)
+                                if t.ms == pair.b[t.asset].ms && x.stage == Stage::Submitted =>
+                            {
+                                "activation_tie"
+                            }
+                            _ if !t.identified => "matching_missing_id",
+                            _ => "matching_identified",
+                        };
+                        let m = &mut self.metrics.maker;
+                        let screen = if t.buy {
+                            &mut m.mirror_buy_screen
+                        } else {
+                            &mut m.sell_screen
+                        };
+                        *screen.entry(reason).or_default() += 1;
+                    }
                     let before = (
                         pair.conflicts,
                         pair.regressions,
@@ -482,6 +529,7 @@ impl Engine {
                 due,
                 expire,
                 cancel: None,
+                cancel_reason: "unset",
                 first: None,
                 initial: self.risk.cash,
                 qty: [D::ZERO; 2],
@@ -532,6 +580,7 @@ impl Engine {
                 };
                 x.censored = true;
                 m.censored += 1;
+                m.maker.cancel("censored", None);
                 m.cancels += 1;
             } else {
                 x.stage = prior;
@@ -547,6 +596,7 @@ impl Engine {
             r.halt = true;
         }
         if expired && matches!(x.stage, Stage::Submitted | Stage::Resting | Stage::Partial) {
+            m.maker.cancel("market_expired", None);
             x.stage = if x.first.is_some() {
                 Stage::Reconciled
             } else {
@@ -576,9 +626,15 @@ impl Engine {
                 x.stage = Stage::Failed;
             } else {
                 m.accepted += 1;
+                for i in 0..2 {
+                    if !x.disabled[i] {
+                        m.maker.queue_at_activation += x.queue[i];
+                    }
+                }
                 x.stage = Stage::Resting;
                 if x.plan.kind == Mode::B && x.disabled.iter().any(|v| *v) {
                     m.reject("post-only single rejection");
+                    x.cancel_reason = "single_post_only_reject";
                     x.cancel = Some(ms + x.delay);
                 }
             }
@@ -599,31 +655,48 @@ impl Engine {
                     x.freeze(r);
                     return Ok(());
                 }
-                if id != &x.id
-                    || x.disabled[t.side]
-                    || t.ms < p.b[t.side].ms
-                    || (t.ms == p.b[t.side].ms
-                        && (activating
-                            || *same_ms_seq != p.b[t.side].cursor.as_ref().map(|(_, n)| *n)))
-                    || t.ms <= x.due
-                    || t.ms > ms
-                    || ms - t.ms > c.max_age_ms
-                    || t.ms >= x.cancel.unwrap_or(i64::MAX)
-                    || t.ms >= x.expire + x.delay
-                    || t.p != x.plan.limit[t.side]
+                let reject = if id != &x.id {
+                    Some("wrong_market")
+                } else if x.disabled[t.side] {
+                    Some("disabled_leg")
+                } else if t.ms <= x.due {
+                    Some("before_activation")
+                } else if t.ms > ms || ms - t.ms > c.max_age_ms {
+                    Some("invalid_timestamp")
+                } else if t.ms >= x.cancel.unwrap_or(i64::MAX).min(x.expire + x.delay) {
+                    Some("after_cancellation")
+                } else if t.ms < p.b[t.side].ms {
+                    Some("older_than_book")
+                } else if t.ms == p.b[t.side].ms && activating {
+                    Some("activation_tie")
+                } else if t.ms == p.b[t.side].ms
+                    && *same_ms_seq != p.b[t.side].cursor.as_ref().map(|(_, n)| *n)
                 {
+                    Some("cursor_changed")
+                } else if t.p != x.plan.limit[t.side] {
+                    Some("wrong_price")
+                } else {
+                    None
+                };
+                if let Some(reason) = reject {
+                    m.maker.outcome(reason);
                     continue;
                 }
                 if !x.seen.insert(t.key.clone()) {
+                    m.maker.outcome("duplicate");
                     m.duplicates += 1;
                     continue;
                 }
                 let i = t.side;
                 let ahead = t.q.min(x.queue[i]);
                 x.queue[i] -= ahead;
+                m.maker.matched_volume += t.q;
+                m.maker.queue_depleted += ahead;
                 let q =
                     execution::lots(((t.q - ahead) * c.liquidity).min(x.plan.size[i] - x.qty[i]));
                 if q > D::ZERO {
+                    m.maker.outcome("fill");
+                    m.maker.fill_volume += q;
                     r.cash -= q * t.p;
                     m.turnover += q * t.p;
                     x.qty[i] += q;
@@ -637,6 +710,12 @@ impl Engine {
                     } else {
                         Stage::Partial
                     };
+                } else if ahead == t.q {
+                    m.maker.outcome("queue_ahead");
+                } else if x.qty[i] == x.plan.size[i] {
+                    m.maker.outcome("leg_full");
+                } else {
+                    m.maker.outcome("rounded_zero");
                 }
             }
             let adverse = (0..2).any(|i| {
@@ -650,16 +729,32 @@ impl Engine {
             }
             let reprice =
                 (0..2).any(|i| x.plan.size[i] > x.qty[i] && p.b[i].bid() != Some(x.plan.limit[i]));
-            if reprice
-                || adverse
-                || ms >= x.expire
-                || r.kill
-                || x.first
-                    .is_some_and(|t| ms >= t + c.unhedged_ms - x.delay * 2 - x.taker_delay)
+            if x.cancel.is_none()
+                && (reprice
+                    || adverse
+                    || ms >= x.expire
+                    || r.kill
+                    || x.first
+                        .is_some_and(|t| ms >= t + c.unhedged_ms - x.delay * 2 - x.taker_delay))
             {
-                x.cancel.get_or_insert(ms.min(x.expire) + x.delay);
+                x.cancel_reason = if r.kill {
+                    "kill"
+                } else if adverse {
+                    "adverse"
+                } else if ms >= x.expire {
+                    "quote_timeout"
+                } else if reprice {
+                    "best_bid_changed"
+                } else {
+                    "unhedged_timeout"
+                };
+                x.cancel = Some(ms.min(x.expire) + x.delay);
             }
-            if x.cancel.is_some_and(|a| ms >= a) && x.stage != Stage::Filled {
+            if let Some(at) = x.cancel
+                && ms >= at
+                && x.stage != Stage::Filled
+            {
+                m.maker.cancel(x.cancel_reason, Some(at - x.due));
                 m.cancels += 1;
                 x.stage = if x.first.is_some() {
                     Stage::Reconciled

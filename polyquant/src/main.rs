@@ -41,7 +41,10 @@ enum Command {
         #[arg(long)]
         input: Option<PathBuf>,
     },
-    Replay,
+    Replay {
+        #[arg(long)]
+        read_only: bool,
+    },
     Backtest {
         #[arg(long)]
         all: bool,
@@ -135,7 +138,7 @@ async fn main() -> Result<()> {
             research::evaluate(args.oracle.as_deref().context("--oracle required")?)?
         }
         Command::Benchmark { iterations } => benchmark(c, iterations)?,
-        Command::Replay | Command::Backtest { .. } => {
+        Command::Replay { .. } | Command::Backtest { .. } => {
             let modes = if matches!(cmd, Command::Backtest { all: true }) {
                 if args.oracle.is_some() {
                     vec![Mode::A, Mode::B, Mode::C]
@@ -168,6 +171,19 @@ async fn main() -> Result<()> {
                         mode,
                         signals.clone(),
                     );
+                    if matches!(cmd, Command::Replay { read_only: true }) {
+                        let db = rusqlite::Connection::open_with_flags(
+                            &args.db,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )?;
+                        let mut e = e;
+                        let batches = recorder::read(&db, &mut e)?;
+                        ensure!(batches > 0 && e.metrics.packets > 0, "empty recording");
+                        let mut report = e.report(trials);
+                        report["batches"] = json!(batches);
+                        runs.push(report);
+                        continue;
+                    }
                     runs.push(recorder::experiment(
                         &args.db,
                         e,

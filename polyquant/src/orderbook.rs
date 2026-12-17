@@ -129,6 +129,109 @@ pub struct Frame {
     transaction_hash: Option<String>,
     trade_id: Option<String>,
 }
+fn usable_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+pub(crate) struct Print {
+    pub buy: bool,
+    pub asset: usize,
+    pub price: D,
+    pub ms: i64,
+    pub identified: bool,
+}
+impl Frame {
+    // Observe before the strict SELL-only execution filter, never synthesize an ID.
+    pub(crate) fn observe(
+        &self,
+        p: &Pair,
+        now: i64,
+        age: i64,
+        m: &mut crate::metrics::Maker,
+    ) -> Option<Print> {
+        if self.event_type != "last_trade_price" {
+            return None;
+        }
+        m.raw_trades += 1;
+        m.with_seq += u64::from(self.seq.is_some());
+        let identified = if self
+            .trade_id
+            .as_deref()
+            .is_some_and(|id| usable_id(id.trim()))
+        {
+            m.trade_id += 1;
+            true
+        } else if self
+            .transaction_hash
+            .as_deref()
+            .is_some_and(|id| usable_id(id.trim()))
+        {
+            m.tx_fallback += 1;
+            true
+        } else {
+            m.missing_id += 1;
+            false
+        };
+        let buy = match self.side.as_deref() {
+            Some("SELL") => {
+                m.sell += 1;
+                m.sell_missing_id += u64::from(!identified);
+                false
+            }
+            Some("BUY") => {
+                m.buy += 1;
+                true
+            }
+            _ => {
+                m.unknown_side += 1;
+                return None;
+            }
+        };
+        let ms = self
+            .timestamp
+            .val()
+            .ok()
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(0);
+        let invalid = ms <= 0 || ms > now || now - ms > age;
+        m.invalid_timestamp += u64::from(invalid);
+        let unsynced = p.valid(now, age).is_err();
+        m.unsynchronized += u64::from(unsynced);
+        let asset = p.idx(self.asset_id.as_deref().unwrap_or("")).ok();
+        m.wrong_asset += u64::from(asset.is_none());
+        let reason = if asset.is_none() {
+            Some("wrong_asset")
+        } else if invalid {
+            Some("invalid_timestamp")
+        } else if unsynced {
+            Some("unsynchronized")
+        } else if self.price.is_none() || self.size.is_none_or(|q| q <= D::ZERO) {
+            Some("invalid_level")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            let screen = if buy {
+                &mut m.mirror_buy_screen
+            } else {
+                &mut m.sell_screen
+            };
+            *screen.entry(reason).or_default() += 1;
+            return None;
+        }
+        let i = asset?;
+        Some(Print {
+            buy,
+            asset: if buy { 1 - i } else { i },
+            price: if buy {
+                D::ONE - self.price?
+            } else {
+                self.price?
+            },
+            ms,
+            identified,
+        })
+    }
+}
 pub fn parse(s: &str) -> Result<Vec<Frame>> {
     if s.trim_start().starts_with('[') {
         Ok(serde_json::from_str(s)?)
@@ -401,18 +504,18 @@ impl Pair {
                     return Ok(None);
                 }
                 let side = self.idx(asset)?;
-                let identity = |s: &str| {
-                    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic())
-                };
-                let key = if let Some(id) =
-                    f.trade_id.as_deref().map(str::trim).filter(|s| identity(s))
+                let key = if let Some(id) = f
+                    .trade_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| usable_id(s))
                 {
                     format!("trade:{id}")
                 } else if let Some(tx) = f
                     .transaction_hash
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| identity(s))
+                    .filter(|s| usable_id(s))
                 {
                     format!(
                         "tx:{}:{side}:{}:{}:{ms}",

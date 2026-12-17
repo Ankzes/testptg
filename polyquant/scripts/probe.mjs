@@ -78,10 +78,10 @@ for(const symbol of ['btc','eth'])for(const duration of [5,15]){
 if(ids.length)tasks.push(capture(WS,{type:'market',assets_ids:ids,initial_dump:true},'ws'));
 await Promise.all(tasks);
 const index=await get('docs-index',docs+'/llms.txt',false);
-const channel=index?.match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]*market-channel\.md/)?.[0];
+const channel=index?.split("\n").find(l=>/market channel/i.test(l))?.match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]+\.md/)?.[0]??"https://docs.polymarket.com/market-data/websocket/market-channel.md";
 if(channel){
   const schema=await get("market-channel",channel,false);
-  const i=schema?.indexOf('last_trade_price');
+  const i=schema?.lastIndexOf('last_trade_price');
   if(i>=0)log("market trade schema",schema.slice(i,i+900));
 }
 const paths=[...new Set((index||'').match(/https:\/\/docs\.polymarket\.com\/[a-zA-Z0-9_/-]+\.md/g))].filter(u=>/delay|changelog|nex\/|rebates|sports|rtds/.test(u));
