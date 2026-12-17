@@ -24,6 +24,8 @@ pub mod strategy;
 pub struct Config {
     pub protocol: String,
     pub measured_delay: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taker_delay_scenario_ms: Option<i64>,
     pub capital: D,
     pub daily_loss: D,
     pub drawdown: D,
@@ -58,6 +60,10 @@ impl Config {
                 && self.assets.iter().all(|s| (1..=16).contains(&s.len())
                     && s.bytes()
                         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        );
+        ensure!(
+            self.taker_delay_scenario_ms
+                .is_none_or(|v| (1..=60000).contains(&v))
         );
         ensure!(matches!(
             self.protocol.as_str(),
@@ -117,12 +123,35 @@ pub struct Market {
     pub min: D,
     pub rate: D,
     pub exponent: u32,
-    pub delay: i64,
+    pub delay: Option<i64>,
+    #[serde(default)]
+    pub delay_source: DelaySource,
+    #[serde(default)]
+    pub itode: Option<bool>,
+    #[serde(default)]
+    pub metadata_conflict: bool,
     pub end: i64,
     pub up_down: bool,
     pub protocol: String,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DelaySource {
+    #[default]
+    Recorded,
+    Milliseconds,
+    Seconds,
+    Disabled,
+    Unknown,
+    Conflict,
+}
 impl Market {
+    pub fn execution_delay(&self, c: &Config) -> Option<i64> {
+        if self.metadata_conflict || self.delay_source == DelaySource::Conflict {
+            return None;
+        }
+        self.delay.or(c.taker_delay_scenario_ms)
+    }
     pub fn validate(&self) -> Result<()> {
         use polymarket_client_sdk_v2::types::U256;
         ensure!((1..=4102444800000).contains(&self.end), "invalid expiry");
@@ -170,10 +199,10 @@ impl Market {
                 && self.min <= dec!(10000)
         );
         ensure!(
-            (0..=60000).contains(&self.delay)
+            self.delay
+                .is_none_or(|d| (0..=60000).contains(&d) && self.itode.is_none_or(|v| v == (d > 0)))
                 && (D::ZERO..=D::ONE).contains(&self.rate)
-                && self.exponent <= 4
-                && (self.rate.is_zero() || self.exponent > 0)
+                && self.exponent <= 4 && (self.rate.is_zero() || self.exponent > 0)
         );
         Ok(())
     }

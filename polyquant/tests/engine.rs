@@ -541,3 +541,29 @@ fn unwind_floor_is_bound_before_latency() {
     assert_eq!(e.risk.locked, D::ZERO);
     assert_eq!(e.risk.cash, dec!(49.75837));
 }
+
+#[test]
+fn unknown_delay_is_recordable_not_executable() {
+    let mut t = ticks();
+    let Event::Start(ref mut list) = t[0].event else {
+        unreachable!()
+    };
+    list[0].delay = None;
+    list[0].itode = Some(true);
+    list[0].delay_source = polyquant::DelaySource::Unknown;
+    for scenario in [None, Some(200)] {
+        let mut c = cfg();
+        c.taker_delay_scenario_ms = scenario;
+        let mut e = Engine::new(c, Mode::B, vec![]);
+        for item in &t[..2] {
+            e.apply(item).unwrap();
+        }
+        assert_eq!(e.metrics.synced, 1);
+        assert_eq!(e.metrics.submitted, u64::from(scenario.is_some()));
+        if scenario.is_none() {
+            let p = e.books.values().next().unwrap();
+            let x = strategy::maker(p, &e.c, Mode::B, None, T + 10).unwrap();
+            assert!(e.risk.validate(&e.c, p, &x, T + 10).is_err());
+        }
+    }
+}

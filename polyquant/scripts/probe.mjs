@@ -57,6 +57,10 @@ for(const symbol of ['btc','eth'])for(const duration of [5,15]){
   const name=symbol+duration;
   const g=(await get('gamma-'+name,GAMMA+'/markets?slug='+slug))?.[0];
   if(!g||!/^0x[0-9a-f]{62,64}$/i.test(g.conditionId))continue;
+  if(name==='btc5'){
+    const market=await get('market-'+name,CLOB+'/markets/'+g.conditionId);
+    if(market)log('delay-fields',Object.fromEntries(Object.entries(market).filter(([k])=>/delay|taker|itode/.test(k))));
+  }
   const c=await get('clob-'+name,CLOB+'/clob-markets/'+g.conditionId);
   log('gamma-'+name,Object.fromEntries(Object.entries(g).filter(([k])=>/delay|conditionId|slug|description|fee|outcomes|negRisk|endDate|clobTokenIds|order.*size|tick|itode/i.test(k))));
   log('clob-'+name,c??null);
@@ -69,5 +73,9 @@ const paths=[...new Set((index||'').match(/https:\/\/docs\.polymarket\.com\/[a-z
 log('references',paths);
 for(const u of paths.filter(u=>!u.includes('sequencing')).slice(0,14)){
   const s=await get(u.split('/').pop().slice(0,-3),u,false);
+  if(s&&u.endsWith('/predictions.md')){
+    const i=s.indexOf('Crypto Taker Delay Drops'); if(i>=0)log('schedule',s.slice(i,i+640));
+  }
+  if(s&&u.endsWith('/rtds-to-polybolt.md'))log('migration',s.slice(0,1700));
   if(s)log('details-'+u.split('/').pop(),s.split('\n').filter(l=>/\b(100|150|250|350|500)\s?(ms|milliseconds)|delay|precision|rounded|eligib|crypto_prices_chainlink/i.test(l)).slice(0,18));
 }

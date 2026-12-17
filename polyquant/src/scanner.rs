@@ -1,4 +1,4 @@
-use crate::{D, Market, now};
+use crate::{D, DelaySource, Market, now};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use polymarket_client_sdk_v2::clob::{Client, types::response::ClobMarketInfoResponse};
@@ -25,6 +25,65 @@ fn strings(v: &V) -> Result<Vec<String>> {
     })
 }
 
+fn scaled(v: &V, multiplier: u32) -> Option<i64> {
+    let d = match v {
+        V::String(s) => s.parse::<D>().ok()?,
+        V::Number(n) => n.to_string().parse::<D>().ok()?,
+        _ => return None,
+    };
+    let ms = d.checked_mul(D::from(multiplier))?;
+    if !ms.fract().is_zero() || ms < D::ZERO || ms > D::from(60000) {
+        return None;
+    }
+    ms.try_into().ok()
+}
+fn delay_fields(raw: &V, g: &V) -> (Option<i64>, DelaySource) {
+    let conflict = (None, DelaySource::Conflict);
+    let flag = raw["itode"].as_bool();
+    if flag.is_none() && !raw["itode"].is_null() {
+        return conflict;
+    }
+    let mut value = None;
+    let mut source = DelaySource::Unknown;
+    for (field, scale) in [
+        (&raw["sd"], 1000),
+        (&g["secondsDelay"], 1000),
+        (&g["takerDelayMs"], 1),
+    ] {
+        if field.is_null() {
+            continue;
+        }
+        let Some(n) = scaled(field, scale) else {
+            return conflict;
+        };
+        if value.is_some_and(|prev| prev != n) || flag.is_some_and(|enabled| enabled != (n > 0)) {
+            return conflict;
+        }
+        value = Some(n);
+        source = if scale == 1 {
+            DelaySource::Milliseconds
+        } else {
+            DelaySource::Seconds
+        };
+    }
+    if flag == Some(false) {
+        return (Some(0), DelaySource::Disabled);
+    }
+    (value, source)
+}
+fn metadata_conflict(g: &V, tick: D, min: D, rate: D, exponent: u32) -> bool {
+    let f = &g["feeSchedule"];
+    [
+        (&g["orderPriceMinTickSize"], tick),
+        (&g["orderMinSize"], min),
+        (&f["rate"], rate),
+        (&f["exponent"], D::from(exponent)),
+    ]
+    .into_iter()
+    .any(|(v, expected)| {
+        !v.is_null() && serde_json::from_value::<D>(v.clone()).ok() != Some(expected)
+    }) || (rate > D::ZERO && !f["takerOnly"].is_null() && f["takerOnly"] != true)
+}
 impl Scanner {
     pub fn new() -> Result<Self> {
         Ok(Self {
@@ -275,15 +334,9 @@ impl Scanner {
                 "missing fee rate"
             );
         }
-        for delay in [&raw["sd"], &g["secondsDelay"]] {
-            ensure!(delay.is_null() || delay.is_i64(), "invalid delay");
-        }
-        let delay = match (raw["sd"].as_i64(), g["secondsDelay"].as_i64()) {
-            (Some(a), Some(b)) if a == b => a,
-            (Some(a), None) | (None, Some(a)) => a,
-            _ => anyhow::bail!("unknown or inconsistent taker delay"),
-        };
-        ensure!((0..=60).contains(&delay));
+        let (delay, delay_source) = delay_fields(&raw, g);
+        let itode = raw["itode"].as_bool();
+        let unavailable = raw["ao"] == false;
         // SDK B256 cannot represent bytes31. Verify original ID before padding for deserialization.
         if id.len() == 64 {
             raw["c"] = V::String(format!("{id}00"));
@@ -318,7 +371,17 @@ impl Scanner {
             min: info.min_order_size,
             rate,
             exponent,
-            delay: delay * 1000,
+            delay,
+            delay_source,
+            itode,
+            metadata_conflict: unavailable
+                || metadata_conflict(
+                    g,
+                    info.min_tick_size.as_decimal(),
+                    info.min_order_size,
+                    rate,
+                    exponent,
+                ),
             end,
             up_down,
             protocol: protocol.into(),
@@ -377,7 +440,7 @@ mod tests {
             .await?;
         server.await?;
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].delay, 3000);
+        assert_eq!(list[0].delay, Some(3000));
         assert_eq!(list[0].rate, D::new(7, 2));
         Ok(())
     }
@@ -455,5 +518,53 @@ mod tests {
         );
         server.await?;
         Ok(())
+    }
+}
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn public_metadata_has_flag_but_no_duration() {
+        let data: V =
+            serde_json::from_str(include_str!("../fixtures/public-49986475246.json")).unwrap();
+        for sample in data["markets"].as_array().unwrap() {
+            let raw = &sample["clob"];
+            let g = &sample["gamma"];
+            let info: ClobMarketInfoResponse = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(raw["itode"], true);
+            assert_eq!(delay_fields(raw, g), (None, DelaySource::Unknown));
+            assert_eq!(info.condition_id.to_string(), g["conditionId"]);
+            let fees = info.fee_details.unwrap();
+            assert!(fees.taker_only && fees.exponent == 1);
+            assert_eq!(
+                metadata_conflict(
+                    g,
+                    info.min_tick_size.as_decimal(),
+                    info.min_order_size,
+                    fees.rate,
+                    fees.exponent
+                ),
+                g["slug"].as_str().unwrap().contains("-5m-")
+            );
+        }
+    }
+    #[test]
+    fn exact_units_and_contradictions() {
+        for (c, g, want) in [
+            (
+                json!({"sd":"0.15","itode":true}),
+                json!({"takerDelayMs":150}),
+                Some(150),
+            ),
+            (json!({"sd":null}), json!({"secondsDelay":0.1}), Some(100)),
+            (json!({"itode":false}), json!({}), Some(0)),
+            (json!({"sd":2}), json!({"takerDelayMs":150}), None),
+            (json!({"itode":true}), json!({"secondsDelay":0}), None),
+            (json!({"sd":0.0001}), json!({}), None),
+            (json!({}), json!({"takerDelayMs":0.15}), None),
+        ] {
+            assert_eq!(delay_fields(&c, &g).0, want)
+        }
     }
 }

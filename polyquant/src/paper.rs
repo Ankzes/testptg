@@ -58,6 +58,7 @@ struct Cycle {
     start: i64,
     due: i64,
     delay: i64,
+    taker_delay: i64,
     expire: i64,
     cancel: Option<i64>,
     first: Option<i64>,
@@ -357,6 +358,14 @@ impl Engine {
             {
                 continue;
             }
+            let Some(taker_delay) = p.m.execution_delay(&self.c) else {
+                self.metrics.reject(if p.m.metadata_conflict {
+                    "metadata conflict"
+                } else {
+                    "unconfirmed taker delay"
+                });
+                continue;
+            };
             let protocol = self.protocol.get_or_insert_with(|| {
                 if self.c.protocol == "first" {
                     p.m.protocol.clone()
@@ -412,7 +421,7 @@ impl Engine {
                 self.metrics.reject(&e.to_string());
                 continue;
             }
-            let due = ms + cfg.delay_ms + if self.mode == Mode::A { p.m.delay } else { 0 };
+            let due = ms + cfg.delay_ms;
             self.metrics.submitted += 1;
             let queue = [0, 1].map(|i| {
                 p.b[i].bids.get(&plan.limit[i]).copied().unwrap_or_default() * cfg.queue_factor
@@ -434,6 +443,7 @@ impl Engine {
                 stage: Stage::Submitted,
                 start: ms,
                 delay: cfg.delay_ms,
+                taker_delay,
                 due,
                 expire,
                 cancel: None,
@@ -610,7 +620,7 @@ impl Engine {
                 || ms >= x.expire
                 || r.kill
                 || x.first
-                    .is_some_and(|t| ms >= t + c.unhedged_ms - x.delay * 2 - p.m.delay)
+                    .is_some_and(|t| ms >= t + c.unhedged_ms - x.delay * 2 - x.taker_delay)
             {
                 x.cancel.get_or_insert(ms.min(x.expire) + x.delay);
             }
@@ -641,7 +651,7 @@ impl Engine {
                 x.stage = Stage::AwaitSettlement;
             } else if x.qty[0] != x.qty[1] || x.merge.is_none() {
                 x.stage = Stage::Unwind;
-                x.due = ms + x.delay + p.m.delay;
+                x.due = ms + x.delay + x.taker_delay;
                 x.exit_floor = [0, 1].map(|i| {
                     if good {
                         (p.b[i].bid().unwrap() - c.slippage).max(p.m.tick)
@@ -663,7 +673,7 @@ impl Engine {
                 x.stage = Stage::AwaitSettlement;
             } else if ms >= x.due && !good {
                 m.no_exit += 1;
-                x.due = ms + x.delay + p.m.delay;
+                x.due = ms + x.delay + x.taker_delay;
                 x.exit_floor = [D::ONE; 2];
             }
         }
@@ -691,7 +701,7 @@ impl Engine {
                 m.fees += f.fee;
                 m.turnover += f.value;
             }
-            x.due = ms + x.delay + p.m.delay;
+            x.due = ms + x.delay + x.taker_delay;
             if x.qty == [keep; 2] {
                 x.stage = Stage::Merge
             }

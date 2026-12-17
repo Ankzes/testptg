@@ -55,7 +55,14 @@ impl Risk {
         ensure!(!self.kill && !self.halt && self.streak < 3, "breaker");
         p.valid(ms, c.max_age_ms)?;
         ensure!(
-            ms + c.delay_ms + p.m.delay + c.unhedged_ms + c.merge_ms + c.quote_ms < p.m.end,
+            ms + c.delay_ms
+                + p.m
+                    .execution_delay(c)
+                    .ok_or_else(|| anyhow::anyhow!("unknown execution parameters"))?
+                + c.unhedged_ms
+                + c.merge_ms
+                + c.quote_ms
+                < p.m.end,
             "expiry"
         );
         ensure!(
