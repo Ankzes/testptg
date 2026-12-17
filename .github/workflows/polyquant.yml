@@ -23,6 +23,8 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/probe.mjs
+      - run: node scripts/trades-v2.mjs
+        continue-on-error: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
