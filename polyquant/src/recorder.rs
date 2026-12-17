@@ -625,7 +625,10 @@ mod tests {
         );
         let (tx, mut rx) = mpsc::channel(1);
         emit(&mut e, &tx, Event::Beat)?;
-        assert!(emit(&mut e, &tx, Event::Kill).is_err());
+        assert_eq!(
+            emit(&mut e, &tx, Event::Kill).unwrap_err().to_string(),
+            "recorder queue full"
+        );
         assert!(!e.risk.kill);
         assert_eq!(e.metrics.dropped_events, 1);
         let (sent, first) = tokio::join!(down(&mut e, &tx), rx.recv());
@@ -633,6 +636,12 @@ mod tests {
         assert!(matches!(first.unwrap().event, Event::Beat));
         assert!(matches!(rx.recv().await.unwrap().event, Event::Down));
         assert_eq!(e.metrics.disconnects, 1);
+        drop(rx);
+        assert_eq!(
+            emit(&mut e, &tx, Event::Kill).unwrap_err().to_string(),
+            "recorder writer closed"
+        );
+        assert!(!e.risk.kill);
         Ok(())
     }
 
@@ -653,6 +662,7 @@ mod tests {
         else {
             unreachable!()
         };
+        let tick = json!({"event_type":"tick_size_change","asset_id":markets[0].tokens[0],"market":markets[0].id,"timestamp":now(),"old_tick_size":"0.01","new_tick_size":"0.001"});
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -664,6 +674,15 @@ mod tests {
             assert_eq!(msg["assets_ids"].as_array().unwrap().len(), 2);
             let packet = packet.replace("1800000000000", &now().to_string());
             ws.send(Message::Text(packet.into())).await.unwrap();
+            ws.send(Message::Text(tick.to_string().into()))
+                .await
+                .unwrap();
+            for op in ["unsubscribe", "subscribe"] {
+                let request = ws.next().await.unwrap().unwrap();
+                let parsed: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                assert_eq!(parsed["operation"], op);
+                assert_eq!(parsed["assets_ids"], msg["assets_ids"]);
+            }
             ws.close(None).await.unwrap();
         });
         let mut engine = Engine::new(
@@ -680,6 +699,7 @@ mod tests {
         assert!(res.is_err());
         server.await?;
         assert_eq!(engine.metrics.synced, 1);
+        assert_eq!(engine.metrics.tick_resyncs, 1);
         Ok(())
     }
 }

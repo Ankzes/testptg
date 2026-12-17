@@ -612,3 +612,90 @@ fn smoke_needs_two_mirrored_successors_after_cached_books() {
     assert_eq!(e.metrics.updates, 4);
     assert_eq!(e.metrics.duplicates, 2);
 }
+
+fn snapshots() -> Vec<serde_json::Value> {
+    let Event::Data(raw) = &ticks()[1].event else {
+        unreachable!()
+    };
+    serde_json::from_str(raw).unwrap()
+}
+
+fn frame(p: &mut Pair, v: &serde_json::Value) -> anyhow::Result<()> {
+    p.apply(parse(&v.to_string())?.pop().unwrap())?;
+    Ok(())
+}
+
+#[test]
+fn same_cursor_correction_requires_two_new_mirrored_updates() {
+    let mut p = pair();
+    let mut b = snapshots();
+    b[0]["bids"][0]["size"] = json!("15");
+    b[1]["asks"][0]["size"] = json!("15");
+    for book in &b {
+        frame(&mut p, book).unwrap();
+    }
+    assert_eq!(p.conflicts, 2);
+    assert!(p.valid(T + 50, 500).is_err());
+    change(&mut p, 0, 2, "e").unwrap();
+    assert!(p.valid(T + 50, 500).is_err());
+    change(&mut p, 1, 2, "e").unwrap();
+    p.valid(T + 50, 500).unwrap();
+    frame(&mut p, &b[0]).unwrap();
+    assert_eq!(p.b[0].cursor.as_ref().unwrap().1, 2);
+    assert!(change(&mut p, 0, 4, "e").is_err());
+}
+
+#[test]
+fn unsequenced_reset_and_partial_cursor_do_not_authorize_trading() {
+    let mut p = pair();
+    let mut b = snapshots().remove(0);
+    b["epoch"] = json!(null);
+    assert!(frame(&mut p, &b).is_err());
+    b["seq"] = json!(null);
+    frame(&mut p, &b).unwrap();
+    frame(&mut p, &b).unwrap();
+    assert!(p.b[0].cursor.is_none());
+    assert!(p.valid(T + 50, 500).is_err());
+}
+
+#[test]
+fn time_regression_never_advances_freshness() {
+    let mut p = pair();
+    for i in 0..2 {
+        change(&mut p, i, 2, "e").unwrap();
+    }
+    for mut book in snapshots() {
+        book["seq"] = json!(3);
+        book["timestamp"] = json!(T + 20);
+        frame(&mut p, &book).unwrap();
+    }
+    assert_eq!(p.regressions, 2);
+    assert_eq!(p.b[0].ms, T + 20);
+    assert!(p.valid(T + 50, 500).is_err());
+    for i in 0..2 {
+        change(&mut p, i, 4, "e").unwrap();
+    }
+    p.valid(T + 50, 500).unwrap();
+}
+
+#[test]
+fn tick_transition_needs_new_baselines_and_does_not_restore_spent_depth() {
+    let mut p = pair();
+    p.spent.insert((0, dec!(0.48)), dec!(3));
+    let msg = json!({"event_type":"tick_size_change","asset_id":p.m.tokens[0],"market":p.m.id,"timestamp":T,"old_tick_size":"0.01","new_tick_size":"0.001"});
+    frame(&mut p, &msg).unwrap();
+    frame(&mut p, &msg).unwrap();
+    assert_eq!(p.tick_changes, 1);
+    assert!(p.resubscribe);
+    change(&mut p, 0, 2, "e").unwrap();
+    assert_eq!(p.skipped, 1);
+    for b in snapshots() {
+        frame(&mut p, &b).unwrap();
+    }
+    assert!(p.valid(T + 50, 500).is_err());
+    for i in 0..2 {
+        change(&mut p, i, 2, "e").unwrap();
+    }
+    p.valid(T + 50, 500).unwrap();
+    assert_eq!(p.spent[&(0, dec!(0.48))], dec!(3));
+}
