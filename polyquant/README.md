@@ -132,3 +132,22 @@ sudo journalctl -fu polyquant.service
 
 ### Проверка записи
 `cargo test --locked --lib recorder_load -- --ignored --nocapture` запускает отдельный тест на диске временного каталога. Три прогона по 4 секунды с 200 мс тройным пиком и проверкой чтения архивов. Публичный 15-минутный прогон запускается через Actions → Polyquant public soak → Run workflow. Артефакт содержит JSON отчёт без базы. Успех задания допускает сетевые разрывы. Сверяйте reconnect_reasons, subscription_refreshes, resync_skipped и reject. dropped_events отражает отказы очереди, число несостоявшихся обновлений во время обрыва неизвестно. coverage_pct показывает долю подписок с валидной парой хотя бы один раз. writer.events_per_second включает служебные события и простои. sql_max_us измеряет вызов SQLite с фиксацией FULL, flush_max_us включает кодирование и ротацию.
+
+### Почему нет maker fills
+В каталоге polyquant используйте исходный TOML прогона и путь к главной БД вместе с её сегментами. Для стандартного config.toml с delay_ms=100, queue_factor=1.5, liquidity=0.5 и quote_ms=3000 сценарий 150 мс можно воспроизвести без изменения файла.
+
+```bash
+cargo build --release --locked
+cfg=$(mktemp)
+sed '/^taker_delay_scenario_ms[[:space:]]*=/d' config.toml > "$cfg"
+printf '\ntaker_delay_scenario_ms = 150\n' >> "$cfg"
+target/release/polyquant replay --read-only --strategy b --config "$cfg" --db improved.sqlite > maker.json
+python3 -c 'import json; print(json.dumps(json.load(open("maker.json"))["experiments"][0]["metrics"]["maker"],indent=2))'
+```
+
+Этот режим открывает SQLite только для чтения и не регистрирует эксперимент. Сохраните maker.json. Сверьте packets, submitted и accepted с исходным прогоном. В metrics.maker:
+
+- raw_trades считает декодированные last_trade_price. Снимки и Unsupported сюда не входят. missing_id, invalid_timestamp (будущее или старше max_age_ms), unsynchronized и wrong_asset могут пересекаться. tx_fallback — эвристика по хешу транзакции и полям сделки, одинаковые fills могут склеиться.
+- sell_screen и mirror_buy_screen показывают первый фильтр в момент сообщения. Для BUY проверяется цена 1−p другого токена только в диагностике. Складывать объёмы нельзя. matching_missing_id означает совпадение до окончательной проверки пакета, без доказательства исполнения. Если sell_missing_id равно sell при sell>0, ни один SELL не мог уменьшить очередь. Если и matching_missing_id равно нулю, были дополнительные препятствия.
+- execution учитывает идентифицированные SELL, дошедшие до обработки активной котировки после проверки пакета. Включает отказ из-за смены курсора при одинаковом времени, дубликаты, queue_ahead, округление и fill. Отсутствующие категории равны нулю. Сравните matched_volume с queue_depleted и fill_volume в токенах. queue_at_activation суммирует обе активные стороны по всем циклам. Очередь берёт максимум объёма при отправке и активации, умноженный на queue_factor. Снятие чужой ликвидности не доказывает продвижения.
+- cancel_reasons показывает первую причину отмены пары. best_bid_changed срабатывает при смене лучшего bid на любой незаполненной стороне. lifetime_histogram показывает мс от расчётной активации до вступления отмены в силу, включая задержку отмены. Цензурированные и истёкшие циклы без известного времени отмены не входят. cooldown означает паузу после закрытого цикла. after_cancellation проверяет биржевое время относительно срока отмены ещё отслеживаемой заявки.

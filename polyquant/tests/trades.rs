@@ -99,3 +99,125 @@ fn unknown_identity_and_timestamp_equal_to_arrival_are_insufficient() {
     assert_eq!(e.metrics.fills, 0);
     assert_eq!(e.risk.cash, dec!(50));
 }
+
+#[test]
+fn empty_nex_identity_and_mirrored_buy_cannot_spend_queue() {
+    let mut e = engine(true);
+    let mut sell = packet(3);
+    sell["transaction_hash"] = json!("");
+    let mut buy = sell.clone();
+    buy["side"] = json!("BUY");
+    buy["asset_id"] = packet(4)["asset_id"].clone();
+    buy["price"] = json!("0.52");
+    send(&mut e, json!([sell, buy]));
+    let m = &e.metrics.maker;
+    assert_eq!(
+        (m.raw_trades, m.buy, m.sell, m.missing_id, m.sell_missing_id),
+        (2, 1, 1, 2, 1)
+    );
+    assert_eq!(m.sell_screen["matching_missing_id"], 1);
+    assert_eq!(m.mirror_buy_screen["matching_missing_id"], 1);
+    assert_eq!(m.queue_depleted, dec!(0));
+    sell["trade_id"] = json!("match");
+    buy["trade_id"] = json!("match");
+    sell["size"] = json!("15");
+    buy["size"] = json!("15");
+    send(&mut e, json!([buy, sell]));
+    let m = &e.metrics.maker;
+    assert_eq!(m.queue_depleted, dec!(15));
+    assert_eq!(m.execution["queue_ahead"], 1);
+    assert_eq!(m.matched_volume, dec!(15));
+    assert_eq!(e.metrics.fills, 0);
+}
+
+#[test]
+fn screen_separates_timing_price_and_book_validity() {
+    let mut e = engine(true);
+    let mut print = packet(3);
+    print["timestamp"] = json!(T + 110);
+    send(&mut e, print.clone());
+    print["timestamp"] = json!(T + 1011);
+    send(&mut e, print.clone());
+    print["timestamp"] = json!(T + 200);
+    print["price"] = json!("0.47");
+    send(&mut e, print.clone());
+    send(&mut e, packet(5));
+    print["price"] = json!("0.48");
+    send(&mut e, print.clone());
+    let m = &e.metrics.maker;
+    for key in [
+        "before_activation",
+        "invalid_timestamp",
+        "wrong_price",
+        "older_than_book",
+    ] {
+        assert_eq!(m.sell_screen[key], 1);
+        assert_eq!(m.execution[key], 1);
+    }
+    e.apply(&Tick {
+        ms: T + 2600,
+        event: Event::Data(print.to_string()),
+    })
+    .unwrap();
+    assert_eq!(e.metrics.maker.unsynchronized, 1);
+    assert_eq!(e.metrics.fills, 0);
+}
+
+#[test]
+fn timeout_records_lifetime_and_excludes_late_trade() {
+    let mut e = engine(true);
+    let mut books = packet(5);
+    for b in books.as_array_mut().unwrap() {
+        b["timestamp"] = json!(T + 3100);
+    }
+    e.apply(&Tick {
+        ms: T + 3110,
+        event: Event::Data(books.to_string()),
+    })
+    .unwrap();
+    let mut late = packet(3);
+    late["timestamp"] = json!(T + 3210);
+    e.apply(&Tick {
+        ms: T + 3210,
+        event: Event::Data(late.to_string()),
+    })
+    .unwrap();
+    let m = &e.metrics.maker;
+    assert_eq!(m.cancel_reasons["quote_timeout"], 1);
+    assert_eq!(m.lifetime_ms_total, 3100);
+    assert_eq!(m.lifetime_histogram["3001+"], 1);
+    assert_eq!(m.execution["after_cancellation"], 1);
+    assert_eq!(e.metrics.fills, 0);
+}
+
+#[test]
+fn cli_read_only_does_not_append_experiment() {
+    let path = std::env::temp_dir().join(format!(
+        "polyquant-readonly-{}-{}.sqlite",
+        std::process::id(),
+        polyquant::now()
+    ));
+    let db = polyquant::recorder::create(&path, "fixture").unwrap();
+    polyquant::recorder::append(&db, &[tick(0), tick(1), tick(2), tick(3)]).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_polyquant"))
+        .args(["replay", "--read-only", "--strategy", "b", "--db"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["experiments"][0]["metrics"]["maker"]["execution"]["fill"],
+        1
+    );
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM experiments", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(db);
+    std::fs::remove_file(path).unwrap();
+}
